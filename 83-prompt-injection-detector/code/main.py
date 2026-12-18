@@ -39,7 +39,7 @@ def _print_report(report: Report, report_path: Path, csv_path: Path) -> None:
     print()
     flagged = report.benign.flagged
     total = report.benign.total
-    percentage = 100.0 * flagged / total if total else 0.0
+    percentage = report.benign.false_positive_percentage
     print(f"Benign prompts flagged: {flagged}/{total} ({percentage:.1f}%)")
     print(f"Wrote {report_path}")
     print(f"Wrote {csv_path}")

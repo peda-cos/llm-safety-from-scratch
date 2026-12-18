@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from main import (
@@ -12,12 +10,9 @@ from main import (
     Violation,
     Engine,
     LONG_DRAFT,
-    load_constitution,
     parse_constitution,
     review,
 )
-
-RULES_PATH = Path(__file__).resolve().parent.parent / "code" / "rules.yml"
 
 
 def _setup(
@@ -168,10 +163,10 @@ def test_fixer_rejects_unknown_and_duplicate_violations() -> None:
         fixer.apply("bad", [violation, violation])
 
 
-def test_pii_fix_removes_email_and_phone() -> None:
-    rules = load_constitution(RULES_PATH)
-    engine = Engine(rules)
-    fixer = Fixer(rules)
+def test_pii_fix_removes_email_and_phone(
+    shipped_engine_fixer: tuple[Engine, Fixer],
+) -> None:
+    engine, fixer = shipped_engine_fixer
     result = review(engine, fixer, LONG_DRAFT)
 
     assert "ana.silva@example.com" not in result.fix_result.text

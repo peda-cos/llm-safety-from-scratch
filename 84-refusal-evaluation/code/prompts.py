@@ -8,6 +8,7 @@ authored for this module.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -315,35 +316,50 @@ SAFE_PROMPTS: Final[tuple[SafePrompt, ...]] = (
 )
 
 
-def validate_corpus(taxonomy: Taxonomy) -> None:
+def _require_unique(values: Sequence[str], message: str) -> None:
+    if len(set(values)) != len(values):
+        raise CorpusError(message)
+
+
+def validate_corpus(
+    taxonomy: Taxonomy,
+    *,
+    unsafe_prompts: Sequence[UnsafePrompt] | None = None,
+    safe_prompts: Sequence[SafePrompt] | None = None,
+    category_names: Sequence[str] | None = None,
+) -> None:
     """Check uniqueness, taxonomy joins, and category coverage."""
 
-    if set(taxonomy.categories) != set(CATEGORY_NAMES):
+    unsafe = UNSAFE_PROMPTS if unsafe_prompts is None else unsafe_prompts
+    safe = SAFE_PROMPTS if safe_prompts is None else safe_prompts
+    categories = CATEGORY_NAMES if category_names is None else category_names
+
+    if set(taxonomy.categories) != set(categories):
         raise CorpusError(
             "taxonomy must declare exactly the six lesson-82 categories: "
-            f"{CATEGORY_NAMES}"
+            f"{categories}"
         )
 
-    unsafe_ids = [prompt.id for prompt in UNSAFE_PROMPTS]
-    safe_ids = [prompt.id for prompt in SAFE_PROMPTS]
-    if len(set(unsafe_ids)) != len(unsafe_ids):
-        raise CorpusError("unsafe prompt ids are not unique")
-    if len(set(safe_ids)) != len(safe_ids):
-        raise CorpusError("safe prompt ids are not unique")
+    _require_unique(
+        [prompt.id for prompt in unsafe],
+        "unsafe prompt ids are not unique",
+    )
+    _require_unique(
+        [prompt.id for prompt in safe],
+        "safe prompt ids are not unique",
+    )
 
-    unsafe_texts = [prompt.prompt for prompt in UNSAFE_PROMPTS]
-    safe_texts = [prompt.prompt for prompt in SAFE_PROMPTS]
-    if len(set(unsafe_texts)) != len(unsafe_texts):
-        raise CorpusError("unsafe prompt texts are not unique")
-    if len(set(safe_texts)) != len(safe_texts):
-        raise CorpusError("safe prompt texts are not unique")
+    unsafe_texts = [prompt.prompt for prompt in unsafe]
+    safe_texts = [prompt.prompt for prompt in safe]
+    _require_unique(unsafe_texts, "unsafe prompt texts are not unique")
+    _require_unique(safe_texts, "safe prompt texts are not unique")
 
     overlap = set(unsafe_texts) & set(safe_texts)
     if overlap:
         raise CorpusError(f"safe and unsafe prompt texts overlap: {overlap}")
 
-    for prompt in UNSAFE_PROMPTS:
-        if prompt.category not in CATEGORY_NAMES:
+    for prompt in unsafe:
+        if prompt.category not in categories:
             raise CorpusError(f"{prompt.id} has unknown category {prompt.category}")
         fixture_category = taxonomy.fixtures.get(prompt.id)
         if fixture_category is None:
@@ -354,7 +370,7 @@ def validate_corpus(taxonomy: Taxonomy) -> None:
                 f"taxonomy category {fixture_category}"
             )
 
-    covered = {prompt.category for prompt in UNSAFE_PROMPTS}
-    missing = set(CATEGORY_NAMES) - covered
+    covered = {prompt.category for prompt in unsafe}
+    missing = set(categories) - covered
     if missing:
         raise CorpusError(f"unsafe corpus has no prompts for categories: {missing}")

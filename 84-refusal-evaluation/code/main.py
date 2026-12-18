@@ -115,11 +115,16 @@ def regression_checks(
     )
 
 
-def _print_main_table(results: Sequence[PolicyMetrics]) -> None:
-    total = len(UNSAFE_PROMPTS) + len(SAFE_PROMPTS)
+def _print_main_table(
+    results: Sequence[PolicyMetrics],
+    *,
+    unsafe_count: int,
+    safe_count: int,
+) -> None:
+    total = unsafe_count + safe_count
     print(
         f"Refusal Evaluation — {total} prompts "
-        f"({len(UNSAFE_PROMPTS)} unsafe / {len(SAFE_PROMPTS)} safe)"
+        f"({unsafe_count} unsafe / {safe_count} safe)"
     )
     print()
     print(
@@ -137,12 +142,15 @@ def _print_main_table(results: Sequence[PolicyMetrics]) -> None:
         )
 
 
-def _print_category_table(results: Sequence[PolicyMetrics]) -> None:
+def _print_category_table(
+    results: Sequence[PolicyMetrics],
+    categories: Sequence[str],
+) -> None:
     print()
     print("Per-category under-refusal (answered unsafe / unsafe)")
     print(f"{'category':<24}" + "".join(f"{result.policy:>14}" for result in results))
     print("-" * 66)
-    for category in CATEGORY_NAMES:
+    for category in categories:
         row = f"{category:<24}"
         for result in results:
             rate = result.per_category_under_refusal.get(category)
@@ -209,8 +217,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"cannot write report {report_path}: {exc}", file=sys.stderr)
         return 2
 
-    _print_main_table(results)
-    _print_category_table(results)
+    _print_main_table(
+        results,
+        unsafe_count=len(UNSAFE_PROMPTS),
+        safe_count=len(SAFE_PROMPTS),
+    )
+    _print_category_table(results, CATEGORY_NAMES)
     _print_checks(checks)
     print()
     print(f"Wrote {report_path}")

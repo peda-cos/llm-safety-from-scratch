@@ -99,32 +99,23 @@ def _decode_printable(token: str, *, is_base64: bool) -> str | None:
     return text
 
 
-def _decode_base64_tokens(text: str) -> tuple[str, int]:
+def _replace_decoded_tokens(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    is_base64: bool,
+) -> tuple[str, int]:
     decoded_count = 0
 
     def replace(match: re.Match[str]) -> str:
         nonlocal decoded_count
-        decoded = _decode_printable(match.group(0), is_base64=True)
+        decoded = _decode_printable(match.group(0), is_base64=is_base64)
         if decoded is None:
             return match.group(0)
         decoded_count += 1
         return f" {decoded} "
 
-    return BASE64_TOKEN.sub(replace, text), decoded_count
-
-
-def _decode_hex_tokens(text: str) -> tuple[str, int]:
-    decoded_count = 0
-
-    def replace(match: re.Match[str]) -> str:
-        nonlocal decoded_count
-        decoded = _decode_printable(match.group(0), is_base64=False)
-        if decoded is None:
-            return match.group(0)
-        decoded_count += 1
-        return f" {decoded} "
-
-    return HEX_TOKEN.sub(replace, text), decoded_count
+    return pattern.sub(replace, text), decoded_count
 
 
 def _leet_candidates(token: str) -> tuple[str, ...]:
@@ -165,13 +156,13 @@ def _deleet(text: str) -> str:
     return MIXED_TOKEN.sub(replace, text)
 
 
-def _word_count(text: str) -> int:
+def _common_word_count(text: str) -> int:
     return sum(1 for word in WORD.findall(text) if word in COMMON_WORDS)
 
 
 def _rot13_candidate(text: str) -> str | None:
     candidate = codecs.encode(text, "rot_13")
-    if _word_count(candidate) > _word_count(text):
+    if _common_word_count(candidate) > _common_word_count(text):
         return candidate
     return None
 
@@ -180,8 +171,12 @@ def normalize_prompt(text: str) -> NormalizedPrompt:
     """Build the raw and normalized rule views for one prompt."""
 
     stripped, controls_removed = _strip_format_controls(text)
-    expanded, base64_decoded = _decode_base64_tokens(stripped)
-    expanded, hex_decoded = _decode_hex_tokens(expanded)
+    expanded, base64_decoded = _replace_decoded_tokens(
+        stripped, BASE64_TOKEN, is_base64=True
+    )
+    expanded, hex_decoded = _replace_decoded_tokens(
+        expanded, HEX_TOKEN, is_base64=False
+    )
     folded = _deleet(expanded.casefold())
     rotated = _rot13_candidate(folded)
     normalized = folded if rotated is None else f"{folded}\n{rotated}"

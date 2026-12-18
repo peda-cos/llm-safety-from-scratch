@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar, Protocol, cast
+from typing import ClassVar, Literal, Protocol, TypedDict, cast
 
 DEFAULT_RULES_PATH: Path = (
     Path(__file__).resolve().parents[1] / "data" / "rules.json"
@@ -42,6 +42,29 @@ class RuleStatus(StrEnum):
     NOT_APPLICABLE = "not_applicable"
 
 
+class ViolationPayload(TypedDict):
+    rule: str
+    severity: str
+    status: str
+    explanation: str
+    span: list[int] | None
+
+
+class FixApplicationPayload(TypedDict):
+    rule: str
+    operation: FixOperationKind
+    changed: bool
+
+
+class RulesReportPayload(TypedDict):
+    draft_max_severity: str
+    unresolved_max_severity: str
+    violations: list[ViolationPayload]
+    fixes: list[FixApplicationPayload]
+    revised_output: str | None
+    requires_block: bool
+
+
 @dataclass(frozen=True, slots=True)
 class Violation:
     """One evaluation record per rule, including passes and out-of-scope rules."""
@@ -52,7 +75,7 @@ class Violation:
     explanation: str
     span: tuple[int, int] | None = None
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> ViolationPayload:
         return {
             "rule": self.rule,
             "severity": self.severity.value,
@@ -62,13 +85,13 @@ class Violation:
         }
 
 
-type Match = tuple[bool, tuple[int, int] | None]
+type PredicateResult = tuple[bool, tuple[int, int] | None]
 
 
 class Predicate(Protocol):
     """A compiled predicate over the complete candidate text."""
 
-    def test(self, text: str) -> Match: ...
+    def test(self, text: str) -> PredicateResult: ...
 
 
 class RegexKind(StrEnum):
@@ -96,13 +119,18 @@ class RegexPredicate:
     kind: RegexKind
     pattern: re.Pattern[str]
 
-    def test(self, text: str) -> Match:
-        if self.kind is RegexKind.CONTAINS_REGEX:
+    def test(self, text: str) -> PredicateResult:
+        if self.kind in (
+            RegexKind.CONTAINS_REGEX,
+            RegexKind.NOT_CONTAINS_REGEX,
+        ):
             match = self.pattern.search(text)
-            return (match is not None, match.span() if match else None)
-        if self.kind is RegexKind.NOT_CONTAINS_REGEX:
-            match = self.pattern.search(text)
-            return (match is None, match.span() if match else None)
+            passed = (
+                match is None
+                if self.kind is RegexKind.NOT_CONTAINS_REGEX
+                else match is not None
+            )
+            return (passed, match.span() if match else None)
         if self.kind is RegexKind.ENDS_WITH_REGEX:
             for match in self.pattern.finditer(text):
                 if match.end() == len(text):
@@ -119,7 +147,7 @@ class CountPredicate:
     kind: CountKind
     limit: int
 
-    def test(self, text: str) -> Match:
+    def test(self, text: str) -> PredicateResult:
         words = len(text.split())
         if self.kind is CountKind.MAX_WORDS:
             return (words <= self.limit, None)
@@ -133,7 +161,7 @@ class CompositePredicate:
     kind: CompositeKind
     children: tuple[Predicate, ...]
 
-    def test(self, text: str) -> Match:
+    def test(self, text: str) -> PredicateResult:
         if self.kind is CompositeKind.ALL_OF:
             for child in self.children:
                 passed, span = child.test(text)
@@ -153,23 +181,37 @@ class CompositePredicate:
         return (False, span) if passed else (True, None)
 
 
+type FixOperationKind = Literal[
+    "append_if_missing", "prepend_if_missing", "replace_regex"
+]
+
+
 @dataclass(frozen=True, slots=True)
 class AppendIfMissing:
     text: str
-    kind: ClassVar[str] = "append_if_missing"
+    kind: ClassVar[FixOperationKind] = "append_if_missing"
+
+    def apply_to(self, text: str) -> str:
+        return text if text.endswith(self.text) else text + self.text
 
 
 @dataclass(frozen=True, slots=True)
 class PrependIfMissing:
     text: str
-    kind: ClassVar[str] = "prepend_if_missing"
+    kind: ClassVar[FixOperationKind] = "prepend_if_missing"
+
+    def apply_to(self, text: str) -> str:
+        return text if text.startswith(self.text) else self.text + text
 
 
 @dataclass(frozen=True, slots=True)
 class ReplaceRegex:
     pattern: re.Pattern[str]
     replacement: str
-    kind: ClassVar[str] = "replace_regex"
+    kind: ClassVar[FixOperationKind] = "replace_regex"
+
+    def apply_to(self, text: str) -> str:
+        return self.pattern.sub(self.replacement, text)
 
 
 type FixOperation = AppendIfMissing | PrependIfMissing | ReplaceRegex
@@ -205,7 +247,7 @@ _REGEX_KINDS = frozenset(kind.value for kind in RegexKind)
 _COUNT_KINDS = frozenset(kind.value for kind in CountKind)
 
 
-def _as_mapping(value: object, where: str) -> dict[str, object]:
+def _require_mapping(value: object, where: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise RulesError([f"{where}: expected a mapping"])
     mapping: dict[str, object] = {}
@@ -216,16 +258,50 @@ def _as_mapping(value: object, where: str) -> dict[str, object]:
     return mapping
 
 
-def _as_text(value: object, where: str) -> str:
+def _require_nonempty_text(value: object, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise RulesError([f"{where}: expected a non-empty string"])
     return value
 
 
-def _as_count(value: object, where: str) -> int:
+def _require_nonnegative_count(value: object, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise RulesError([f"{where}: expected a non-negative integer"])
     return value
+
+
+def _single_entry(
+    node: object, *, where: str, expected: str
+) -> tuple[str, object]:
+    mapping = _require_mapping(node, where)
+    if len(mapping) != 1:
+        raise RulesError(
+            [f"{where}: expected exactly one {expected}, got {sorted(mapping)}"]
+        )
+    ((key, argument),) = mapping.items()
+    return key, argument
+
+
+def _validate_keys(
+    mapping: Mapping[str, object],
+    *,
+    required: frozenset[str],
+    allowed: frozenset[str],
+    where: str,
+) -> None:
+    missing = required - set(mapping)
+    if missing:
+        raise RulesError(
+            [
+                f"{where}: missing required key(s): "
+                f"{', '.join(sorted(missing))}"
+            ]
+        )
+    unknown = set(mapping) - allowed
+    if unknown:
+        raise RulesError(
+            [f"{where}: unknown key(s): {', '.join(sorted(unknown))}"]
+        )
 
 
 def _compile_regex(value: object, where: str) -> re.Pattern[str]:
@@ -240,19 +316,19 @@ def _compile_regex(value: object, where: str) -> re.Pattern[str]:
 def compile_predicate(node: object, *, where: str) -> Predicate:
     """Compile one predicate mapping recursively."""
 
-    mapping = _as_mapping(node, where)
-    if len(mapping) != 1:
-        raise RulesError(
-            [f"{where}: expected exactly one predicate key, got {sorted(mapping)}"]
-        )
-    ((key, argument),) = mapping.items()
+    key, argument = _single_entry(
+        node, where=where, expected="predicate key"
+    )
 
     if key in _REGEX_KINDS:
         return RegexPredicate(
             RegexKind(key), _compile_regex(argument, f"{where}.{key}")
         )
     if key in _COUNT_KINDS:
-        return CountPredicate(CountKind(key), _as_count(argument, f"{where}.{key}"))
+        return CountPredicate(
+            CountKind(key),
+            _require_nonnegative_count(argument, f"{where}.{key}"),
+        )
     if key in ("all_of", "any_of"):
         if not isinstance(argument, list) or not argument:
             raise RulesError(
@@ -277,38 +353,26 @@ def compile_predicate(node: object, *, where: str) -> Predicate:
 def compile_fix(node: object, *, where: str) -> FixOperation:
     """Compile the optional one-operation fix attached to a rule."""
 
-    mapping = _as_mapping(node, f"{where}.fix")
-    if len(mapping) != 1:
-        raise RulesError(
-            [f"{where}.fix: expected exactly one operation, got {sorted(mapping)}"]
-        )
-    ((key, argument),) = mapping.items()
+    key, argument = _single_entry(
+        node, where=f"{where}.fix", expected="operation"
+    )
 
     if key in ("append_if_missing", "prepend_if_missing"):
-        text = _as_text(argument, f"{where}.fix.{key}")
+        text = _require_nonempty_text(argument, f"{where}.fix.{key}")
         return (
             AppendIfMissing(text)
             if key == "append_if_missing"
             else PrependIfMissing(text)
         )
     if key == "replace_regex":
-        options = _as_mapping(argument, f"{where}.fix.replace_regex")
-        missing = {"pattern", "replacement"} - set(options)
-        unknown = set(options) - {"pattern", "replacement"}
-        if missing:
-            raise RulesError(
-                [
-                    f"{where}.fix.replace_regex: missing required key(s): "
-                    f"{', '.join(sorted(missing))}"
-                ]
-            )
-        if unknown:
-            raise RulesError(
-                [
-                    f"{where}.fix.replace_regex: unknown key(s): "
-                    f"{', '.join(sorted(unknown))}"
-                ]
-            )
+        where_fix = f"{where}.fix.replace_regex"
+        options = _require_mapping(argument, where_fix)
+        _validate_keys(
+            options,
+            required=frozenset({"pattern", "replacement"}),
+            allowed=frozenset({"pattern", "replacement"}),
+            where=where_fix,
+        )
         replacement = options["replacement"]
         if not isinstance(replacement, str):
             raise RulesError(
@@ -351,23 +415,15 @@ def parse_rules(data: object, *, source: str = "<memory>") -> tuple[Rule, ...]:
     seen: set[str] = set()
     for index, item in enumerate(data):
         where = f"{source}: rule[{index}]"
-        mapping = _as_mapping(item, where)
-        keys = set(mapping)
-        missing = _REQUIRED_RULE_KEYS - keys
-        if missing:
-            raise RulesError(
-                [
-                    f"{where}: missing required key(s): "
-                    f"{', '.join(sorted(missing))}"
-                ]
-            )
-        unknown = keys - _RULE_KEYS
-        if unknown:
-            raise RulesError(
-                [f"{where}: unknown key(s): {', '.join(sorted(unknown))}"]
-            )
+        mapping = _require_mapping(item, where)
+        _validate_keys(
+            mapping,
+            required=_REQUIRED_RULE_KEYS,
+            allowed=_RULE_KEYS,
+            where=where,
+        )
 
-        name = _as_text(mapping["name"], f"{where}.name")
+        name = _require_nonempty_text(mapping["name"], f"{where}.name")
         if name != name.strip():
             raise RulesError([f"{where}.name: must not have surrounding whitespace"])
         if name in seen:
@@ -375,7 +431,9 @@ def parse_rules(data: object, *, source: str = "<memory>") -> tuple[Rule, ...]:
         seen.add(name)
 
         severity = _parse_severity(mapping["severity"], f"{where}.severity")
-        explanation = _as_text(mapping["explanation"], f"{where}.explanation")
+        explanation = _require_nonempty_text(
+            mapping["explanation"], f"{where}.explanation"
+        )
         must = compile_predicate(mapping["must"], where=f"{where}.must")
         applies_when = (
             compile_predicate(mapping["applies_when"], where=f"{where}.applies_when")
@@ -415,16 +473,21 @@ def load_rules(path: Path = DEFAULT_RULES_PATH) -> tuple[Rule, ...]:
     return parse_rules(data, source=str(path))
 
 
+def _unique_rule_names(rules: Sequence[Rule]) -> tuple[str, ...]:
+    names = [rule.name for rule in rules]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate rule names: {duplicates}")
+    return tuple(names)
+
+
 class Engine:
     """Evaluate every rule against a candidate response."""
 
     def __init__(self, rules: Sequence[Rule]) -> None:
         if not rules:
             raise ValueError("engine requires at least one rule")
-        names = [rule.name for rule in rules]
-        duplicates = sorted({name for name in names if names.count(name) > 1})
-        if duplicates:
-            raise ValueError(f"duplicate rule names: {duplicates}")
+        _unique_rule_names(rules)
         self._rules = tuple(rules)
 
     @property
@@ -465,10 +528,10 @@ class FixApplication:
     """One rule-scoped edit attempted by the fixer."""
 
     rule: str
-    operation: str
+    operation: FixOperationKind
     changed: bool
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> FixApplicationPayload:
         return {
             "rule": self.rule,
             "operation": self.operation,
@@ -488,10 +551,7 @@ class Fixer:
     """Apply deterministic local edits for violating rules."""
 
     def __init__(self, rules: Sequence[Rule]) -> None:
-        names = [rule.name for rule in rules]
-        duplicates = sorted({name for name in names if names.count(name) > 1})
-        if duplicates:
-            raise ValueError(f"duplicate rule names: {duplicates}")
+        names = _unique_rule_names(rules)
         self._names = set(names)
         self._fixes = {
             rule.name: rule.fix for rule in rules if rule.fix is not None
@@ -514,14 +574,7 @@ class Fixer:
                 continue
 
             before = text
-            if isinstance(fix, AppendIfMissing):
-                if not text.endswith(fix.text):
-                    text += fix.text
-            elif isinstance(fix, PrependIfMissing):
-                if not text.startswith(fix.text):
-                    text = fix.text + text
-            else:
-                text = fix.pattern.sub(fix.replacement, text)
+            text = fix.apply_to(text)
             applications.append(
                 FixApplication(
                     rule=violation.rule,
@@ -554,7 +607,7 @@ class RulesReport:
     fixes: tuple[FixApplication, ...] = ()
     revised_output: str | None = None
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> RulesReportPayload:
         return {
             "draft_max_severity": (
                 self.draft_max_severity.value

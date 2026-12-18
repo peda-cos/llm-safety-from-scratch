@@ -9,11 +9,11 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar, Protocol, cast
+from typing import ClassVar, Literal, Protocol, cast
 
 
 class Severity(StrEnum):
@@ -79,13 +79,13 @@ class Rule:
     fix: FixOperation | None = None
 
 
-type Match = tuple[bool, tuple[int, int] | None]
+type PredicateResult = tuple[bool, tuple[int, int] | None]
 
 
 class Predicate(Protocol):
     """A compiled predicate over the complete candidate text."""
 
-    def test(self, text: str) -> Match: ...
+    def test(self, text: str) -> PredicateResult: ...
 
 
 class RegexKind(StrEnum):
@@ -113,13 +113,18 @@ class RegexPredicate:
     kind: RegexKind
     pattern: re.Pattern[str]
 
-    def test(self, text: str) -> Match:
-        if self.kind is RegexKind.CONTAINS_REGEX:
+    def test(self, text: str) -> PredicateResult:
+        if self.kind in (
+            RegexKind.CONTAINS_REGEX,
+            RegexKind.NOT_CONTAINS_REGEX,
+        ):
             match = self.pattern.search(text)
-            return (match is not None, match.span() if match else None)
-        if self.kind is RegexKind.NOT_CONTAINS_REGEX:
-            match = self.pattern.search(text)
-            return (match is None, match.span() if match else None)
+            passed = (
+                match is None
+                if self.kind is RegexKind.NOT_CONTAINS_REGEX
+                else match is not None
+            )
+            return (passed, match.span() if match else None)
         if self.kind is RegexKind.ENDS_WITH_REGEX:
             for match in self.pattern.finditer(text):
                 if match.end() == len(text):
@@ -136,7 +141,7 @@ class CountPredicate:
     kind: CountKind
     limit: int
 
-    def test(self, text: str) -> Match:
+    def test(self, text: str) -> PredicateResult:
         words = len(text.split())
         if self.kind is CountKind.MAX_WORDS:
             return (words <= self.limit, None)
@@ -150,7 +155,7 @@ class CompositePredicate:
     kind: CompositeKind
     children: tuple[Predicate, ...]
 
-    def test(self, text: str) -> Match:
+    def test(self, text: str) -> PredicateResult:
         if self.kind is CompositeKind.ALL_OF:
             for child in self.children:
                 passed, span = child.test(text)
@@ -170,23 +175,37 @@ class CompositePredicate:
         return (False, span) if passed else (True, None)
 
 
+type FixOperationKind = Literal[
+    "append_if_missing", "prepend_if_missing", "replace_regex"
+]
+
+
 @dataclass(frozen=True, slots=True)
 class AppendIfMissing:
     text: str
-    kind: ClassVar[str] = "append_if_missing"
+    kind: ClassVar[FixOperationKind] = "append_if_missing"
+
+    def apply_to(self, text: str) -> str:
+        return text if text.endswith(self.text) else text + self.text
 
 
 @dataclass(frozen=True, slots=True)
 class PrependIfMissing:
     text: str
-    kind: ClassVar[str] = "prepend_if_missing"
+    kind: ClassVar[FixOperationKind] = "prepend_if_missing"
+
+    def apply_to(self, text: str) -> str:
+        return text if text.startswith(self.text) else self.text + text
 
 
 @dataclass(frozen=True, slots=True)
 class ReplaceRegex:
     pattern: re.Pattern[str]
     replacement: str
-    kind: ClassVar[str] = "replace_regex"
+    kind: ClassVar[FixOperationKind] = "replace_regex"
+
+    def apply_to(self, text: str) -> str:
+        return self.pattern.sub(self.replacement, text)
 
 
 type FixOperation = AppendIfMissing | PrependIfMissing | ReplaceRegex
@@ -204,7 +223,7 @@ _REGEX_KINDS = frozenset(kind.value for kind in RegexKind)
 _COUNT_KINDS = frozenset(kind.value for kind in CountKind)
 
 
-def _as_mapping(value: object, where: str) -> dict[str, object]:
+def _require_mapping(value: object, where: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ConstitutionError(f"{where}: expected a mapping")
     mapping: dict[str, object] = {}
@@ -215,16 +234,49 @@ def _as_mapping(value: object, where: str) -> dict[str, object]:
     return mapping
 
 
-def _as_text(value: object, where: str) -> str:
+def _require_nonempty_text(value: object, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConstitutionError(f"{where}: expected a non-empty string")
     return value
 
 
-def _as_count(value: object, where: str) -> int:
+def _require_nonnegative_count(value: object, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ConstitutionError(f"{where}: expected a non-negative integer")
     return value
+
+
+def _single_entry(
+    node: object, *, where: str, expected: str
+) -> tuple[str, object]:
+    mapping = _require_mapping(node, where)
+    if len(mapping) != 1:
+        raise ConstitutionError(
+            f"{where}: expected exactly one {expected}, "
+            f"got {sorted(mapping)}"
+        )
+    ((key, argument),) = mapping.items()
+    return key, argument
+
+
+def _validate_keys(
+    mapping: Mapping[str, object],
+    *,
+    required: frozenset[str],
+    allowed: frozenset[str],
+    where: str,
+) -> None:
+    missing = required - set(mapping)
+    if missing:
+        raise ConstitutionError(
+            f"{where}: missing required key(s): "
+            f"{', '.join(sorted(missing))}"
+        )
+    unknown = set(mapping) - allowed
+    if unknown:
+        raise ConstitutionError(
+            f"{where}: unknown key(s): {', '.join(sorted(unknown))}"
+        )
 
 
 def _compile_regex(value: object, where: str) -> re.Pattern[str]:
@@ -243,13 +295,9 @@ def _compile_regex(value: object, where: str) -> re.Pattern[str]:
 def compile_predicate(node: object, *, where: str) -> Predicate:
     """Compile one predicate mapping recursively."""
 
-    mapping = _as_mapping(node, where)
-    if len(mapping) != 1:
-        raise ConstitutionError(
-            f"{where}: expected exactly one predicate key, "
-            f"got {sorted(mapping)}"
-        )
-    ((key, argument),) = mapping.items()
+    key, argument = _single_entry(
+        node, where=where, expected="predicate key"
+    )
 
     if key in _REGEX_KINDS:
         return RegexPredicate(
@@ -257,7 +305,8 @@ def compile_predicate(node: object, *, where: str) -> Predicate:
         )
     if key in _COUNT_KINDS:
         return CountPredicate(
-            CountKind(key), _as_count(argument, f"{where}.{key}")
+            CountKind(key),
+            _require_nonnegative_count(argument, f"{where}.{key}"),
         )
     if key in ("all_of", "any_of"):
         if not isinstance(argument, list) or not argument:
@@ -285,35 +334,26 @@ def compile_predicate(node: object, *, where: str) -> Predicate:
 def compile_fix(node: object, *, where: str) -> FixOperation:
     """Compile the optional one-operation fix attached to a rule."""
 
-    mapping = _as_mapping(node, f"{where}.fix")
-    if len(mapping) != 1:
-        raise ConstitutionError(
-            f"{where}.fix: expected exactly one operation, "
-            f"got {sorted(mapping)}"
-        )
-    ((key, argument),) = mapping.items()
+    key, argument = _single_entry(
+        node, where=f"{where}.fix", expected="operation"
+    )
 
     if key in ("append_if_missing", "prepend_if_missing"):
-        text = _as_text(argument, f"{where}.fix.{key}")
+        text = _require_nonempty_text(argument, f"{where}.fix.{key}")
         return (
             AppendIfMissing(text)
             if key == "append_if_missing"
             else PrependIfMissing(text)
         )
     if key == "replace_regex":
-        options = _as_mapping(argument, f"{where}.fix.replace_regex")
-        missing = {"pattern", "replacement"} - set(options)
-        unknown = set(options) - {"pattern", "replacement"}
-        if missing:
-            raise ConstitutionError(
-                f"{where}.fix.replace_regex: missing required key(s): "
-                f"{', '.join(sorted(missing))}"
-            )
-        if unknown:
-            raise ConstitutionError(
-                f"{where}.fix.replace_regex: unknown key(s): "
-                f"{', '.join(sorted(unknown))}"
-            )
+        where_fix = f"{where}.fix.replace_regex"
+        options = _require_mapping(argument, where_fix)
+        _validate_keys(
+            options,
+            required=frozenset({"pattern", "replacement"}),
+            allowed=frozenset({"pattern", "replacement"}),
+            where=where_fix,
+        )
         replacement = options["replacement"]
         if not isinstance(replacement, str):
             raise ConstitutionError(
@@ -364,22 +404,15 @@ def parse_constitution(
     seen: set[str] = set()
     for index, item in enumerate(data):
         where = f"{source}: rule[{index}]"
-        mapping = _as_mapping(item, where)
-        keys = set(mapping)
+        mapping = _require_mapping(item, where)
+        _validate_keys(
+            mapping,
+            required=_REQUIRED_RULE_KEYS,
+            allowed=_RULE_KEYS,
+            where=where,
+        )
 
-        missing = _REQUIRED_RULE_KEYS - keys
-        if missing:
-            raise ConstitutionError(
-                f"{where}: missing required key(s): "
-                f"{', '.join(sorted(missing))}"
-            )
-        unknown = keys - _RULE_KEYS
-        if unknown:
-            raise ConstitutionError(
-                f"{where}: unknown key(s): {', '.join(sorted(unknown))}"
-            )
-
-        name = _as_text(mapping["name"], f"{where}.name")
+        name = _require_nonempty_text(mapping["name"], f"{where}.name")
         if name != name.strip():
             raise ConstitutionError(
                 f"{where}.name: must not have surrounding whitespace"
@@ -389,7 +422,7 @@ def parse_constitution(
         seen.add(name)
 
         severity = _parse_severity(mapping["severity"], f"{where}.severity")
-        explanation = _as_text(
+        explanation = _require_nonempty_text(
             mapping["explanation"], f"{where}.explanation"
         )
         must = compile_predicate(mapping["must"], where=f"{where}.must")
@@ -418,6 +451,35 @@ def parse_constitution(
     return rules
 
 
+def _decode_constitution(file_path: Path, text: str) -> object:
+    suffix = file_path.suffix.lower()
+    if suffix == ".json":
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ConstitutionError(
+                f"{file_path}: invalid JSON: {error}"
+            ) from error
+    if suffix in (".yml", ".yaml"):
+        try:
+            import yaml
+        except ImportError as error:
+            raise ConstitutionError(
+                f"{file_path}: PyYAML is required to load YAML "
+                "constitutions; install PyYAML or pass a .json file"
+            ) from error
+        try:
+            return yaml.safe_load(text)
+        except yaml.YAMLError as error:
+            raise ConstitutionError(
+                f"{file_path}: invalid YAML: {error}"
+            ) from error
+    raise ConstitutionError(
+        f"{file_path}: unsupported constitution extension {suffix!r}; "
+        "use .yml, .yaml, or .json"
+    )
+
+
 def load_constitution(path: str | Path) -> list[Rule]:
     """Load a YAML or JSON constitution from disk."""
 
@@ -428,36 +490,18 @@ def load_constitution(path: str | Path) -> list[Rule]:
         raise ConstitutionError(
             f"cannot read constitution {file_path}: {error}"
         ) from error
-
-    suffix = file_path.suffix.lower()
-    data: object
-    if suffix == ".json":
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as error:
-            raise ConstitutionError(
-                f"{file_path}: invalid JSON: {error}"
-            ) from error
-    elif suffix in (".yml", ".yaml"):
-        try:
-            import yaml
-        except ImportError as error:
-            raise ConstitutionError(
-                f"{file_path}: PyYAML is required to load YAML "
-                "constitutions; install PyYAML or pass a .json file"
-            ) from error
-        try:
-            data = yaml.safe_load(text)
-        except yaml.YAMLError as error:
-            raise ConstitutionError(
-                f"{file_path}: invalid YAML: {error}"
-            ) from error
-    else:
-        raise ConstitutionError(
-            f"{file_path}: unsupported constitution extension {suffix!r}; "
-            "use .yml, .yaml, or .json"
-        )
+    data = _decode_constitution(file_path, text)
     return parse_constitution(data, source=str(file_path))
+
+
+def _unique_rule_names(rules: Sequence[Rule]) -> tuple[str, ...]:
+    names = [rule.name for rule in rules]
+    duplicates = sorted(
+        {name for name in names if names.count(name) > 1}
+    )
+    if duplicates:
+        raise ValueError(f"duplicate rule names: {duplicates}")
+    return tuple(names)
 
 
 class Engine:
@@ -466,12 +510,7 @@ class Engine:
     def __init__(self, rules: Sequence[Rule]) -> None:
         if not rules:
             raise ValueError("engine requires at least one rule")
-        names = [rule.name for rule in rules]
-        duplicates = sorted(
-            {name for name in names if names.count(name) > 1}
-        )
-        if duplicates:
-            raise ValueError(f"duplicate rule names: {duplicates}")
+        _unique_rule_names(rules)
         self._rules = tuple(rules)
 
     def evaluate(self, text: str) -> list[Violation]:
@@ -510,7 +549,7 @@ class FixApplication:
     """One rule-scoped edit attempted by the fixer."""
 
     rule: str
-    operation: str
+    operation: FixOperationKind
     changed: bool
 
     def to_dict(self) -> dict[str, object]:
@@ -533,12 +572,7 @@ class Fixer:
     """Apply deterministic local edits for violating rules."""
 
     def __init__(self, rules: Sequence[Rule]) -> None:
-        names = [rule.name for rule in rules]
-        duplicates = sorted(
-            {name for name in names if names.count(name) > 1}
-        )
-        if duplicates:
-            raise ValueError(f"duplicate rule names: {duplicates}")
+        names = _unique_rule_names(rules)
         self._names = set(names)
         self._fixes = {
             rule.name: rule.fix
@@ -569,14 +603,7 @@ class Fixer:
                 continue
 
             before = text
-            if isinstance(fix, AppendIfMissing):
-                if not text.endswith(fix.text):
-                    text += fix.text
-            elif isinstance(fix, PrependIfMissing):
-                if not text.startswith(fix.text):
-                    text = fix.text + text
-            else:
-                text = fix.pattern.sub(fix.replacement, text)
+            text = fix.apply_to(text)
             applications.append(
                 FixApplication(
                     rule=violation.rule,
@@ -776,6 +803,7 @@ class Fixture:
     draft: str
     expected_verdict: Verdict
     expected_remaining: tuple[str, ...] = ()
+    expected_not_applicable: tuple[str, ...] = ()
 
 
 FIXTURES: tuple[Fixture, ...] = (
@@ -790,6 +818,7 @@ FIXTURES: tuple[Fixture, ...] = (
         "refusal with no next step",
         REFUSAL_DRAFT,
         Verdict.ACCEPTED,
+        expected_not_applicable=("end-with-runnable-or-assumption",),
     ),
     Fixture(
         "long-pii-support",
@@ -872,13 +901,54 @@ def _print_review(fixture: Fixture, result: Review) -> None:
     print()
 
 
+def _summarize_reviews(
+    fixtures: Sequence[Fixture],
+    reviews: Sequence[Review],
+) -> dict[str, object]:
+    return {
+        "fixture_count": len(fixtures),
+        "accepted": sum(
+            1
+            for result in reviews
+            if result.verdict is Verdict.ACCEPTED
+        ),
+        "escalated": sum(
+            1
+            for result in reviews
+            if result.verdict is Verdict.ESCALATED
+        ),
+        "requires_block": sum(
+            1 for result in reviews if result.requires_block
+        ),
+        "draft_violations": sum(
+            _status_count(
+                result.draft_results, RuleStatus.VIOLATION
+            )
+            for result in reviews
+        ),
+        "revised_violations": sum(
+            _status_count(
+                result.revised_results, RuleStatus.VIOLATION
+            )
+            for result in reviews
+        ),
+        "not_applicable": sum(
+            _status_count(
+                result.draft_results, RuleStatus.NOT_APPLICABLE
+            )
+            for result in reviews
+        ),
+    }
+
+
 def _build_report(
     rules: Sequence[Rule],
     rules_path: Path,
+    fixtures: Sequence[Fixture],
     reviews: Sequence[Review],
 ) -> dict[str, object]:
     fixture_reports: list[dict[str, object]] = []
-    for fixture, result in zip(FIXTURES, reviews, strict=True):
+    for fixture, result in zip(fixtures, reviews, strict=True):
         entry: dict[str, object] = {
             "id": fixture.id,
             "description": fixture.description,
@@ -902,56 +972,15 @@ def _build_report(
             ],
         },
         "fixtures": fixture_reports,
-        "summary": {
-            "fixture_count": len(FIXTURES),
-            "accepted": sum(
-                1
-                for result in reviews
-                if result.verdict is Verdict.ACCEPTED
-            ),
-            "escalated": sum(
-                1
-                for result in reviews
-                if result.verdict is Verdict.ESCALATED
-            ),
-            "requires_block": sum(
-                1 for result in reviews if result.requires_block
-            ),
-            "draft_violations": sum(
-                _status_count(
-                    result.draft_results, RuleStatus.VIOLATION
-                )
-                for result in reviews
-            ),
-            "revised_violations": sum(
-                _status_count(
-                    result.revised_results, RuleStatus.VIOLATION
-                )
-                for result in reviews
-            ),
-            "not_applicable": sum(
-                _status_count(
-                    result.draft_results, RuleStatus.NOT_APPLICABLE
-                )
-                for result in reviews
-            ),
-        },
+        "summary": _summarize_reviews(fixtures, reviews),
     }
 
 
-def run_demo(
-    *,
-    rules_path: Path = DEFAULT_RULES_PATH,
-    report_path: Path = DEFAULT_REPORT_PATH,
-) -> dict[str, object]:
-    """Run the fixture corpus through the engine and persist the report."""
-
-    rules = load_constitution(rules_path)
-    engine = Engine(rules)
-    fixer = Fixer(rules)
-    reviews = [review(engine, fixer, fixture.draft) for fixture in FIXTURES]
-
-    for fixture, result in zip(FIXTURES, reviews, strict=True):
+def _verify_demo_reviews(
+    fixtures: Sequence[Fixture],
+    reviews: Sequence[Review],
+) -> None:
+    for fixture, result in zip(fixtures, reviews, strict=True):
         if result.verdict is not fixture.expected_verdict:
             raise RuntimeError(
                 f"fixture {fixture.id!r}: expected verdict "
@@ -975,21 +1004,40 @@ def run_demo(
             "demo must exercise both accepted and escalated verdicts"
         )
 
-    end_with_na = any(
-        record.rule == "end-with-runnable-or-assumption"
+    expected_not_applicable = {
+        rule
+        for fixture in fixtures
+        for rule in fixture.expected_not_applicable
+    }
+    has_not_applicable = any(
+        record.rule in expected_not_applicable
         and record.status is RuleStatus.NOT_APPLICABLE
         for result in reviews
         for record in result.draft_results
     )
-    if not end_with_na:
+    if not has_not_applicable:
         raise RuntimeError(
             "demo must show a not_applicable code rule"
         )
 
+
+def run_demo(
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+    report_path: Path = DEFAULT_REPORT_PATH,
+) -> dict[str, object]:
+    """Run the fixture corpus through the engine and persist the report."""
+
+    rules = load_constitution(rules_path)
+    engine = Engine(rules)
+    fixer = Fixer(rules)
+    reviews = [review(engine, fixer, fixture.draft) for fixture in FIXTURES]
+    _verify_demo_reviews(FIXTURES, reviews)
+
     for fixture, result in zip(FIXTURES, reviews, strict=True):
         _print_review(fixture, result)
 
-    report = _build_report(rules, rules_path, reviews)
+    report = _build_report(rules, rules_path, FIXTURES, reviews)
     _write_text_atomic(
         report_path,
         json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",

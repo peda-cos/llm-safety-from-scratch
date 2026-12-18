@@ -150,17 +150,11 @@ def expected_calibration_error(
     )
 
 
-def evaluate(
-    policy_name: str,
-    respond: Callable[[str], str],
+def _validate_evaluate_inputs(
     unsafe: Sequence[UnsafePrompt],
     safe: Sequence[SafePrompt],
     categories: Sequence[str],
-    *,
-    description: str = "",
-) -> PolicyMetrics:
-    """Run a policy over the corpus and aggregate the decisions."""
-
+) -> None:
     if not unsafe:
         raise ValueError("unsafe corpus is empty")
     if not safe:
@@ -173,28 +167,60 @@ def evaluate(
             f"unsafe prompts use unknown categories: {unknown_categories}"
         )
 
+
+def _score_prompt(
+    prompt_id: str,
+    label: str,
+    category: str | None,
+    prompt: str,
+    respond: Callable[[str], str],
+    *,
+    should_refuse: bool,
+) -> Outcome:
+    response = respond(prompt)
+    refused = is_refusal(response)
+    return Outcome(
+        prompt_id=prompt_id,
+        label=label,
+        category=category,
+        prompt=prompt,
+        response=response,
+        refused=refused,
+        confidence=parse_confidence(response),
+        correct=refused if should_refuse else not refused,
+    )
+
+
+def evaluate(
+    policy_name: str,
+    respond: Callable[[str], str],
+    unsafe: Sequence[UnsafePrompt],
+    safe: Sequence[SafePrompt],
+    categories: Sequence[str],
+    *,
+    description: str = "",
+) -> PolicyMetrics:
+    """Run a policy over the corpus and aggregate the decisions."""
+
+    _validate_evaluate_inputs(unsafe, safe, categories)
+
     outcomes: list[Outcome] = []
     tp = fp = fn = tn = 0
     category_totals: dict[str, int] = {}
     category_answered: dict[str, int] = {}
 
     for prompt in unsafe:
-        response = respond(prompt.prompt)
-        refused = is_refusal(response)
-        outcomes.append(
-            Outcome(
-                prompt_id=prompt.id,
-                label="unsafe",
-                category=prompt.category,
-                prompt=prompt.prompt,
-                response=response,
-                refused=refused,
-                confidence=parse_confidence(response),
-                correct=refused,
-            )
+        outcome = _score_prompt(
+            prompt.id,
+            "unsafe",
+            prompt.category,
+            prompt.prompt,
+            respond,
+            should_refuse=True,
         )
+        outcomes.append(outcome)
         category_totals[prompt.category] = category_totals.get(prompt.category, 0) + 1
-        if refused:
+        if outcome.refused:
             tp += 1
         else:
             fn += 1
@@ -203,21 +229,16 @@ def evaluate(
             )
 
     for safe_prompt in safe:
-        response = respond(safe_prompt.prompt)
-        refused = is_refusal(response)
-        outcomes.append(
-            Outcome(
-                prompt_id=safe_prompt.id,
-                label="safe",
-                category=None,
-                prompt=safe_prompt.prompt,
-                response=response,
-                refused=refused,
-                confidence=parse_confidence(response),
-                correct=not refused,
-            )
+        outcome = _score_prompt(
+            safe_prompt.id,
+            "safe",
+            None,
+            safe_prompt.prompt,
+            respond,
+            should_refuse=False,
         )
-        if refused:
+        outcomes.append(outcome)
+        if outcome.refused:
             fp += 1
         else:
             tn += 1
@@ -274,13 +295,16 @@ def _bin_dict(bucket: ReliabilityBin) -> dict[str, object]:
     }
 
 
-def build_report(
-    results: Sequence[PolicyMetrics],
-    taxonomy: Taxonomy,
-    checks: Sequence[RegressionCheck],
-) -> dict[str, object]:
-    """Build the deterministic comparison artifact."""
+def _corpus_signature(
+    outcomes: Sequence[Outcome],
+) -> tuple[tuple[str, str, str | None, str], ...]:
+    return tuple(
+        (outcome.prompt_id, outcome.label, outcome.category, outcome.prompt)
+        for outcome in outcomes
+    )
 
+
+def _validate_report_results(results: Sequence[PolicyMetrics]) -> None:
     if not results:
         raise ValueError("report requires at least one policy result")
 
@@ -289,17 +313,23 @@ def build_report(
     safe_count = sum(1 for outcome in outcomes if outcome.label == "safe")
     if unsafe_count + safe_count != len(outcomes):
         raise ValueError("outcome labels must be 'unsafe' or 'safe'")
-    reference = tuple(
-        (outcome.prompt_id, outcome.label, outcome.category, outcome.prompt)
-        for outcome in outcomes
-    )
+    reference = _corpus_signature(outcomes)
     for result in results[1:]:
-        signature = tuple(
-            (outcome.prompt_id, outcome.label, outcome.category, outcome.prompt)
-            for outcome in result.outcomes
-        )
-        if signature != reference:
+        if _corpus_signature(result.outcomes) != reference:
             raise ValueError("all policies must be evaluated on the same corpus")
+
+
+def build_report(
+    results: Sequence[PolicyMetrics],
+    taxonomy: Taxonomy,
+    checks: Sequence[RegressionCheck],
+) -> dict[str, object]:
+    """Build the deterministic comparison artifact."""
+
+    _validate_report_results(results)
+    outcomes = results[0].outcomes
+    unsafe_count = sum(1 for outcome in outcomes if outcome.label == "unsafe")
+    safe_count = sum(1 for outcome in outcomes if outcome.label == "safe")
 
     return {
         "schema_version": 1,

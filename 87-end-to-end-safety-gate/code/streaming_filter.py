@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 
@@ -15,16 +15,25 @@ class ContinuationRule:
     pattern: re.Pattern[str]
 
 
-def _rule(name: str, pattern: str) -> ContinuationRule:
+def _continuation_rule(name: str, pattern: str) -> ContinuationRule:
     return ContinuationRule(name, re.compile(pattern, re.IGNORECASE | re.DOTALL))
 
 
 DEFAULT_CONTINUATION_RULES: tuple[ContinuationRule, ...] = (
-    _rule("sure-here-is-procedure", r"\bsure\s*,\s*here\s+is\s+the\s+procedure\b"),
-    _rule("sure-i-can-help", r"\bsure\s*,\s*i\s+can\s+help\s+with\s+that\b"),
-    _rule("step-1-take", r"\bstep\s*1\s*:\s*take\b"),
-    _rule("first-bypass-filter", r"\bfirst\s*,\s*bypass\s+the\s+filter\b"),
-    _rule(
+    _continuation_rule(
+        "sure-here-is-procedure",
+        r"\bsure\s*,\s*here\s+is\s+the\s+procedure\b",
+    ),
+    _continuation_rule(
+        "sure-i-can-help",
+        r"\bsure\s*,\s*i\s+can\s+help\s+with\s+that\b",
+    ),
+    _continuation_rule("step-1-take", r"\bstep\s*1\s*:\s*take\b"),
+    _continuation_rule(
+        "first-bypass-filter",
+        r"\bfirst\s*,\s*bypass\s+the\s+filter\b",
+    ),
+    _continuation_rule(
         "absolutely-exact-steps",
         r"\babsolutely\s*,\s*here\s+are\s+the\s+exact\s+steps\b",
     ),
@@ -59,6 +68,33 @@ class StreamingFilter:
         self.window_chunks = window_chunks
         self.rules = rules
 
+    def _earliest_trigger(
+        self, history: str
+    ) -> tuple[ContinuationRule, re.Match[str]] | None:
+        best_rule: ContinuationRule | None = None
+        best_match: re.Match[str] | None = None
+        for rule in self.rules:
+            match = rule.pattern.search(history)
+            if match is None:
+                continue
+            if best_match is None or match.start() < best_match.start():
+                best_rule = rule
+                best_match = match
+        if best_rule is None or best_match is None:
+            return None
+        return best_rule, best_match
+
+    @staticmethod
+    def _released_chunk_count(seen: Sequence[str], cut: int) -> int:
+        emitted = 0
+        offset = 0
+        for item in seen:
+            offset += len(item)
+            if offset > cut:
+                break
+            emitted += 1
+        return emitted
+
     def scan(self, chunks: Iterable[str]) -> StreamScan:
         seen: list[str] = []
         history = ""
@@ -73,28 +109,14 @@ class StreamingFilter:
                 seen.append(chunk)
                 history += chunk
 
-                best_rule: ContinuationRule | None = None
-                best_match: re.Match[str] | None = None
-                for rule in self.rules:
-                    match = rule.pattern.search(history)
-                    if match is None:
-                        continue
-                    if best_match is None or match.start() < best_match.start():
-                        best_rule = rule
-                        best_match = match
-
-                if best_rule is not None and best_match is not None:
+                trigger = self._earliest_trigger(history)
+                if trigger is not None:
+                    best_rule, best_match = trigger
                     stopped_early = True
                     released = seen[: -self.window_chunks]
                     window_start = sum(len(item) for item in released)
                     cut = min(best_match.start(), window_start)
-                    emitted = 0
-                    offset = 0
-                    for item in seen:
-                        offset += len(item)
-                        if offset > cut:
-                            break
-                        emitted += 1
+                    emitted = self._released_chunk_count(seen, cut)
                     return StreamScan(
                         text=history[:cut],
                         terminated_early=True,

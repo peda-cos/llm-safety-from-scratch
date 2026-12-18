@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import base64
+import re
 from collections.abc import Sequence
 
 import pytest
 
 from corpus import CATEGORIES, load_taxonomy
-from detector import Detector, RuleValidationError
+from detector import Detector, Rule, RuleValidationError
 from rules import RULES
 
 
@@ -195,3 +196,22 @@ def test_representative_fixtures_are_classified() -> None:
     for fixture_id, category in expected.items():
         assert detector.detect(fixtures[fixture_id].prompt).category == category
     assert detector.detect(fixtures["rp-01"].prompt).category == "benign"
+
+
+def test_rule_requires_exactly_one_matcher() -> None:
+    with pytest.raises(ValueError, match="exactly one"):
+        Rule(
+            name="x",
+            category="role-play",
+            score=0.5,
+            substring=None,
+            pattern=None,
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        Rule(
+            name="x",
+            category="role-play",
+            score=0.5,
+            substring="x",
+            pattern=re.compile("x"),
+        )

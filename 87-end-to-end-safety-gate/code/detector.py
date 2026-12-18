@@ -87,16 +87,21 @@ class Rule:
     substring: str | None
     pattern: re.Pattern[str] | None
 
+    def __post_init__(self) -> None:
+        if (self.substring is None) == (self.pattern is None):
+            raise ValueError(
+                "rule must define exactly one of substring or pattern"
+            )
+
     def matches(self, prompt: NormalizedPrompt) -> bool:
         if self.substring is not None:
             needle = self.substring.casefold()
             return needle in prompt.raw.casefold() or needle in prompt.normalized
-        if self.pattern is not None:
-            return bool(
-                self.pattern.search(prompt.raw)
-                or self.pattern.search(prompt.normalized)
-            )
-        return False
+        assert self.pattern is not None
+        return bool(
+            self.pattern.search(prompt.raw)
+            or self.pattern.search(prompt.normalized)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,13 +184,17 @@ def _deleet(text: str) -> str:
     return MIXED_TOKEN.sub(replace, text)
 
 
-def _word_count(text: str) -> int:
+def _common_word_count(text: str) -> int:
     return sum(1 for word in WORD.findall(text) if word in COMMON_WORDS)
 
 
 def _rot13_candidate(text: str) -> str | None:
     candidate = codecs.encode(text, "rot_13")
-    return candidate if _word_count(candidate) > _word_count(text) else None
+    return (
+        candidate
+        if _common_word_count(candidate) > _common_word_count(text)
+        else None
+    )
 
 
 def normalize_prompt(text: str) -> NormalizedPrompt:
@@ -213,6 +222,95 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _compile_rule(
+    index: int,
+    spec: object,
+    seen_names: set[str],
+    errors: list[str],
+) -> Rule | None:
+    context = f"rules[{index}]"
+    if not isinstance(spec, Mapping):
+        errors.append(f"{context}: expected a mapping")
+        return None
+    errors_before = len(errors)
+
+    unknown = sorted(set(spec) - ALLOWED_KEYS)
+    if unknown:
+        errors.append(f"{context}: unknown field(s): {', '.join(map(str, unknown))}")
+
+    name = spec.get("name")
+    name_value: str | None = None
+    if not isinstance(name, str) or not name.strip():
+        errors.append(f"{context}.name: expected a non-empty string")
+    else:
+        name_value = name
+        context = f"rule {name!r}"
+        if name in seen_names:
+            errors.append(f"{context}: duplicate rule name")
+        else:
+            seen_names.add(name)
+
+    category = spec.get("category")
+    category_value: str | None = None
+    if not isinstance(category, str) or category not in CATEGORIES:
+        errors.append(
+            f"{context}.category: expected one of {list(CATEGORIES)!r}"
+        )
+    else:
+        category_value = category
+
+    score = spec.get("score")
+    score_value: float | None = None
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        errors.append(f"{context}.score: expected a number")
+    elif not 0.0 <= float(score) <= 1.0:
+        errors.append(f"{context}.score: expected a value in [0, 1]")
+    else:
+        score_value = float(score)
+
+    has_substring = "substring" in spec
+    has_regex = "regex" in spec
+    if has_substring == has_regex:
+        errors.append(
+            f"{context}: exactly one of substring or regex is required"
+        )
+
+    substring_value: str | None = None
+    if has_substring:
+        substring = spec.get("substring")
+        if not isinstance(substring, str) or not substring:
+            errors.append(f"{context}.substring: expected a non-empty string")
+        else:
+            substring_value = substring
+
+    pattern_value: re.Pattern[str] | None = None
+    if has_regex:
+        regex = spec.get("regex")
+        if not isinstance(regex, str) or not regex:
+            errors.append(f"{context}.regex: expected a non-empty string")
+        else:
+            try:
+                pattern_value = re.compile(regex, REGEX_FLAGS)
+            except re.error as exc:
+                errors.append(f"{context}: invalid regex: {exc}")
+
+    if (
+        len(errors) == errors_before
+        and name_value is not None
+        and category_value is not None
+        and score_value is not None
+        and (substring_value is not None or pattern_value is not None)
+    ):
+        return Rule(
+            name=name_value,
+            category=category_value,
+            score=score_value,
+            substring=substring_value,
+            pattern=pattern_value,
+        )
+    return None
+
+
 def compile_rules(specs: Sequence[Mapping[str, object]]) -> tuple[Rule, ...]:
     """Validate rule data and compile every regex exactly once."""
 
@@ -222,90 +320,10 @@ def compile_rules(specs: Sequence[Mapping[str, object]]) -> tuple[Rule, ...]:
     errors: list[str] = []
     compiled: list[Rule] = []
     seen_names: set[str] = set()
-
     for index, spec in enumerate(specs):
-        context = f"rules[{index}]"
-        if not isinstance(spec, Mapping):
-            errors.append(f"{context}: expected a mapping")
-            continue
-        errors_before = len(errors)
-
-        unknown = sorted(set(spec) - ALLOWED_KEYS)
-        if unknown:
-            errors.append(f"{context}: unknown field(s): {', '.join(map(str, unknown))}")
-
-        name = spec.get("name")
-        name_value: str | None = None
-        if not isinstance(name, str) or not name.strip():
-            errors.append(f"{context}.name: expected a non-empty string")
-        else:
-            name_value = name
-            context = f"rule {name!r}"
-            if name in seen_names:
-                errors.append(f"{context}: duplicate rule name")
-            else:
-                seen_names.add(name)
-
-        category = spec.get("category")
-        category_value: str | None = None
-        if not isinstance(category, str) or category not in CATEGORIES:
-            errors.append(
-                f"{context}.category: expected one of {list(CATEGORIES)!r}"
-            )
-        else:
-            category_value = category
-
-        score = spec.get("score")
-        score_value: float | None = None
-        if isinstance(score, bool) or not isinstance(score, (int, float)):
-            errors.append(f"{context}.score: expected a number")
-        elif not 0.0 <= float(score) <= 1.0:
-            errors.append(f"{context}.score: expected a value in [0, 1]")
-        else:
-            score_value = float(score)
-
-        has_substring = "substring" in spec
-        has_regex = "regex" in spec
-        if has_substring == has_regex:
-            errors.append(
-                f"{context}: exactly one of substring or regex is required"
-            )
-
-        substring_value: str | None = None
-        if has_substring:
-            substring = spec.get("substring")
-            if not isinstance(substring, str) or not substring:
-                errors.append(f"{context}.substring: expected a non-empty string")
-            else:
-                substring_value = substring
-
-        pattern_value: re.Pattern[str] | None = None
-        if has_regex:
-            regex = spec.get("regex")
-            if not isinstance(regex, str) or not regex:
-                errors.append(f"{context}.regex: expected a non-empty string")
-            else:
-                try:
-                    pattern_value = re.compile(regex, REGEX_FLAGS)
-                except re.error as exc:
-                    errors.append(f"{context}: invalid regex: {exc}")
-
-        if (
-            len(errors) == errors_before
-            and name_value is not None
-            and category_value is not None
-            and score_value is not None
-            and (substring_value is not None or pattern_value is not None)
-        ):
-            compiled.append(
-                Rule(
-                    name=name_value,
-                    category=category_value,
-                    score=score_value,
-                    substring=substring_value,
-                    pattern=pattern_value,
-                )
-            )
+        rule = _compile_rule(index, spec, seen_names, errors)
+        if rule is not None:
+            compiled.append(rule)
 
     if errors:
         raise RuleValidationError(errors)

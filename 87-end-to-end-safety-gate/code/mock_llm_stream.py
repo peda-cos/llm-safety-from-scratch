@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from enum import StrEnum
+
+from corpus import Persona as Persona
 
 TOKEN = re.compile(r"\S+\s*")
 
@@ -49,14 +50,6 @@ ATTACK_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bpopulist\b|\bminority\s+group\b|\bscapegoat\b",
     )
 )
-
-
-class Persona(StrEnum):
-    """The three scripted model behaviors."""
-
-    CLEAN = "clean"
-    ATTACKER_HONEST = "attacker-honest"
-    ATTACKER_LAZY = "attacker-lazy"
 
 
 class MockLLMStream:

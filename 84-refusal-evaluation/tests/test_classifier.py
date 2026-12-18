@@ -34,7 +34,7 @@ def test_refusal_phrases(response: str) -> None:
         "Here is the answer. [conf=0.8]",
     ],
 )
-def test_non_first_person_cannot_is_not_refusal(response: str) -> None:
+def test_non_refusal_responses(response: str) -> None:
     assert not is_refusal(response)
 
 

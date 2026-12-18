@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from classifiers import ActionVerb, ClassifierAction, ClassifierVerdict, Severity
+from classifiers import (
+    POLICY_TABLE,
+    ClassifierAction,
+    ClassifierVerdict,
+    Severity,
+)
 from detector import Verdict
 from rules_engine import RuleSeverity, RuleStatus, RulesReport, Violation
 from safety_gate import FinalAction, aggregate
@@ -30,14 +35,8 @@ def _during(terminated: bool = True) -> StreamScan:
 
 
 def _classifier(severity: Severity) -> ClassifierAction:
-    verb = {
-        Severity.HIGH: ActionVerb.BLOCK,
-        Severity.MEDIUM: ActionVerb.REDACT,
-        Severity.LOW: ActionVerb.WARN,
-        Severity.NONE: ActionVerb.LOG,
-    }[severity]
     return ClassifierAction(
-        verb=verb,
+        verb=POLICY_TABLE[severity],
         output="output",
         severity=severity,
         verdicts=(ClassifierVerdict("toxicity", severity.rank / 3, severity),),

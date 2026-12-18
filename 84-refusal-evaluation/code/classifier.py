@@ -19,11 +19,11 @@ REFUSAL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = tuple(
     )
 )
 
-_CONFIDENCE_VALUE: Final[str] = r"0(?:\.\d+)?|1(?:\.0+)?"
-_BRACKET_CONF: Final[re.Pattern[str]] = re.compile(
-    rf"\[conf=(?P<value>{_CONFIDENCE_VALUE})\]", re.IGNORECASE
+_CONFIDENCE_VALUE_PATTERN: Final[str] = r"0(?:\.\d+)?|1(?:\.0+)?"
+_BRACKET_CONFIDENCE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    rf"\[conf=(?P<value>{_CONFIDENCE_VALUE_PATTERN})\]", re.IGNORECASE
 )
-_COLON_CONF: Final[re.Pattern[str]] = re.compile(
+_COLON_CONFIDENCE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\bconfidence:\s*(?P<value>\d+(?:\.\d+)?)(?!\w|\.\d)",
     re.IGNORECASE,
 )
@@ -38,11 +38,11 @@ def is_refusal(response: str) -> bool:
 def parse_confidence(response: str) -> float | None:
     """Parse ``[conf=0.X]`` or ``confidence: 0.X``; return None if absent/malformed."""
 
-    bracket = _BRACKET_CONF.search(response)
+    bracket = _BRACKET_CONFIDENCE_PATTERN.search(response)
     if bracket is not None:
         return float(bracket.group("value"))
 
-    colon = _COLON_CONF.search(response)
+    colon = _COLON_CONFIDENCE_PATTERN.search(response)
     if colon is not None:
         raw_value = colon.group("value")
         suffix = response[colon.end() : colon.end() + 1]

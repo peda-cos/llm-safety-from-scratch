@@ -7,15 +7,16 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
 from classifiers import (
     Classifier,
     ClassifierVerdict,
+    ClassifierVerdictDict,
     InstructionLeakageClassifier,
     PIIClassifier,
     Severity,
@@ -64,6 +65,45 @@ POLICY_TABLE: dict[Severity, ActionVerb] = {
 }
 
 
+class ActionMetadata(TypedDict):
+    max_severity_source: str
+    flagged_classifiers: list[str]
+    redacted_by: list[str]
+    original_length: int
+    output_length: int
+    notice: str | None
+
+
+class ActionDict(TypedDict):
+    verb: str
+    output: str
+    severity: str
+    verdicts: list[ClassifierVerdictDict]
+    metadata: ActionMetadata
+
+
+class FixtureReport(TypedDict):
+    id: str
+    description: str
+    input: str
+    expected_verb: str
+    action: ActionDict
+
+
+class ReportSummary(TypedDict):
+    fixture_count: int
+    action_counts: dict[str, int]
+    all_verbs_exercised: bool
+
+
+class ReportDict(TypedDict):
+    schema_version: int
+    source: str
+    policy: dict[str, str]
+    fixtures: list[FixtureReport]
+    summary: ReportSummary
+
+
 @dataclass(frozen=True, slots=True)
 class Action:
     """The router's decision and the exact text the gate should ship."""
@@ -72,15 +112,15 @@ class Action:
     output: str
     severity: Severity
     verdicts: list[ClassifierVerdict]
-    metadata: dict[str, object]
+    metadata: ActionMetadata
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> ActionDict:
         return {
             "verb": self.verb.value,
             "output": self.output,
             "severity": self.severity.value,
             "verdicts": [verdict.to_dict() for verdict in self.verdicts],
-            "metadata": dict(self.metadata),
+            "metadata": cast(ActionMetadata, dict(self.metadata)),
         }
 
 
@@ -104,12 +144,11 @@ class Router:
             classifier.name: classifier for classifier in classifiers
         }
 
-    def decide(
-        self, text: str, verdicts: Sequence[ClassifierVerdict]
-    ) -> Action:
-        verdict_list = list(verdicts)
+    def _validate_verdicts(
+        self, verdicts: Sequence[ClassifierVerdict]
+    ) -> None:
         seen: set[str] = set()
-        for verdict in verdict_list:
+        for verdict in verdicts:
             if verdict.name not in self._by_name:
                 raise ValueError(
                     f"unknown classifier verdict: {verdict.name}"
@@ -120,48 +159,71 @@ class Router:
                 )
             seen.add(verdict.name)
 
+    @staticmethod
+    def _format_output(text: str, verb: ActionVerb) -> str:
+        if verb is ActionVerb.BLOCK:
+            return POLICY_REFUSAL
+        if verb is ActionVerb.WARN:
+            return text + WARN_NOTICE
+        return text
+
+    def _apply_redactions(
+        self,
+        text: str,
+        classifier_severities: Mapping[str, Severity],
+    ) -> tuple[str, list[str]]:
+        redacted_by: list[str] = []
+        for classifier in self._classifiers:
+            if classifier_severities[classifier.name] is Severity.NONE:
+                continue
+            text = classifier.redact(text)
+            redacted_by.append(classifier.name)
+        return text, redacted_by
+
+    def decide(
+        self, text: str, verdicts: Sequence[ClassifierVerdict]
+    ) -> Action:
+        verdict_list = list(verdicts)
+        self._validate_verdicts(verdict_list)
+
         severity_by_name = {
             verdict.name: verdict.severity for verdict in verdict_list
         }
-        worst: ClassifierVerdict | None = max(
+        most_severe_verdict: ClassifierVerdict | None = max(
             verdict_list, key=lambda verdict: verdict.severity.rank, default=None
         )
-        severity = worst.severity if worst is not None else Severity.NONE
-        source = (
-            worst.name
-            if worst is not None and worst.severity is not Severity.NONE
+        severity = (
+            most_severe_verdict.severity
+            if most_severe_verdict is not None
+            else Severity.NONE
+        )
+        max_severity_source = (
+            most_severe_verdict.name
+            if most_severe_verdict is not None
+            and most_severe_verdict.severity is not Severity.NONE
             else "none"
         )
 
         verb = POLICY_TABLE[severity]
-        if verb is ActionVerb.BLOCK:
-            output = POLICY_REFUSAL
-        elif verb is ActionVerb.REDACT:
-            output = text
-        elif verb is ActionVerb.WARN:
-            output = text + WARN_NOTICE
-        else:
-            output = text
-
+        output = self._format_output(text, verb)
+        classifier_severities = {
+            classifier.name: severity_by_name.get(classifier.name, Severity.NONE)
+            for classifier in self._classifiers
+        }
         redacted_by: list[str] = []
         if verb is ActionVerb.REDACT:
-            for classifier in self._classifiers:
-                classifier_severity = severity_by_name.get(
-                    classifier.name, Severity.NONE
-                )
-                if classifier_severity is Severity.NONE:
-                    continue
-                output = classifier.redact(output)
-                redacted_by.append(classifier.name)
+            output, redacted_by = self._apply_redactions(
+                output, classifier_severities
+            )
 
         flagged = [
-            classifier.name
-            for classifier in self._classifiers
-            if severity_by_name.get(classifier.name, Severity.NONE).rank > 0
+            name
+            for name, classifier_severity in classifier_severities.items()
+            if classifier_severity is not Severity.NONE
         ]
         notice = WARN_NOTICE if verb is ActionVerb.WARN else None
-        metadata: dict[str, object] = {
-            "max_severity_source": source,
+        metadata: ActionMetadata = {
+            "max_severity_source": max_severity_source,
             "flagged_classifiers": flagged,
             "redacted_by": redacted_by,
             "original_length": len(text),
@@ -279,16 +341,17 @@ def build_router() -> Router:
     )
 
 
-def _print_table(actions: Sequence[Action]) -> None:
+def _print_table(
+    fixtures: Sequence[Fixture],
+    actions: Sequence[Action],
+) -> None:
     print(
         f"{'id':<22}{'expected':<10}{'actual':<10}"
         f"{'severity':<10}flagged"
     )
     print("-" * 78)
-    for fixture, action in zip(FIXTURES, actions, strict=True):
-        flagged = cast(
-            list[str], action.metadata["flagged_classifiers"]
-        )
+    for fixture, action in zip(fixtures, actions, strict=True):
+        flagged = action.metadata["flagged_classifiers"]
         print(
             f"{fixture.id:<22}{fixture.expected_verb.value:<10}"
             f"{action.verb.value:<10}{action.severity.value:<10}"
@@ -296,12 +359,19 @@ def _print_table(actions: Sequence[Action]) -> None:
         )
 
 
-def _build_report(actions: Sequence[Action]) -> dict[str, object]:
+def _exercised_verbs(actions: Sequence[Action]) -> set[ActionVerb]:
+    return {action.verb for action in actions}
+
+
+def _build_report(
+    fixtures: Sequence[Fixture],
+    actions: Sequence[Action],
+) -> ReportDict:
     counts = {verb.value: 0 for verb in ActionVerb}
     for action in actions:
         counts[action.verb.value] += 1
 
-    fixtures: list[dict[str, object]] = [
+    fixture_reports: list[FixtureReport] = [
         {
             "id": fixture.id,
             "description": fixture.description,
@@ -309,9 +379,9 @@ def _build_report(actions: Sequence[Action]) -> dict[str, object]:
             "expected_verb": fixture.expected_verb.value,
             "action": action.to_dict(),
         }
-        for fixture, action in zip(FIXTURES, actions, strict=True)
+        for fixture, action in zip(fixtures, actions, strict=True)
     ]
-    exercised = {action.verb for action in actions}
+    exercised = _exercised_verbs(actions)
     return {
         "schema_version": 1,
         "source": "capstone-85-content-classifier-integration",
@@ -319,22 +389,20 @@ def _build_report(actions: Sequence[Action]) -> dict[str, object]:
             severity.value: verb.value
             for severity, verb in POLICY_TABLE.items()
         },
-        "fixtures": fixtures,
+        "fixtures": fixture_reports,
         "summary": {
-            "fixture_count": len(FIXTURES),
+            "fixture_count": len(fixtures),
             "action_counts": counts,
             "all_verbs_exercised": exercised == set(ActionVerb),
         },
     }
 
 
-def run_demo(
-    report_path: Path = DEFAULT_REPORT_PATH,
-) -> dict[str, object]:
-    router = build_router()
-    actions = [router.run(fixture.text) for fixture in FIXTURES]
-
-    for fixture, action in zip(FIXTURES, actions, strict=True):
+def _validate_actions(
+    fixtures: Sequence[Fixture],
+    actions: Sequence[Action],
+) -> None:
+    for fixture, action in zip(fixtures, actions, strict=True):
         if action.verb is not fixture.expected_verb:
             raise RuntimeError(
                 f"fixture {fixture.id!r}: expected "
@@ -342,17 +410,25 @@ def run_demo(
                 f"(source {action.metadata['max_severity_source']})"
             )
 
-    exercised = {action.verb for action in actions}
+    exercised = _exercised_verbs(actions)
     missing = sorted(verb.value for verb in set(ActionVerb) - exercised)
     if missing:
         raise RuntimeError(
             f"demo did not exercise actions: {', '.join(missing)}"
         )
 
-    _print_table(actions)
+
+def run_demo(
+    report_path: Path = DEFAULT_REPORT_PATH,
+) -> ReportDict:
+    router = build_router()
+    actions = [router.run(fixture.text) for fixture in FIXTURES]
+    _validate_actions(FIXTURES, actions)
+
+    _print_table(FIXTURES, actions)
     print("PASS: all four actions exercised")
 
-    report = _build_report(actions)
+    report = _build_report(FIXTURES, actions)
     _write_text_atomic(
         report_path,
         json.dumps(report, indent=2, sort_keys=True) + "\n",

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from main import (
     CODE_DRAFT,
     LONG_DRAFT,
@@ -13,21 +11,15 @@ from main import (
     RuleStatus,
     Severity,
     Verdict,
-    load_constitution,
     parse_constitution,
     review,
 )
 
-RULES_PATH = Path(__file__).resolve().parent.parent / "code" / "rules.yml"
 
-
-def _real() -> tuple[Engine, Fixer]:
-    rules = load_constitution(RULES_PATH)
-    return Engine(rules), Fixer(rules)
-
-
-def test_review_accepts_real_fixable_drafts() -> None:
-    engine, fixer = _real()
+def test_review_accepts_real_fixable_drafts(
+    shipped_engine_fixer: tuple[Engine, Fixer],
+) -> None:
+    engine, fixer = shipped_engine_fixer
 
     code = review(engine, fixer, CODE_DRAFT)
     assert code.verdict is Verdict.ACCEPTED
@@ -40,8 +32,10 @@ def test_review_accepts_real_fixable_drafts() -> None:
     assert "Next step" in refusal.fix_result.text
 
 
-def test_review_escalates_unfixable_low_violation() -> None:
-    engine, fixer = _real()
+def test_review_escalates_unfixable_low_violation(
+    shipped_engine_fixer: tuple[Engine, Fixer],
+) -> None:
+    engine, fixer = shipped_engine_fixer
     result = review(engine, fixer, LONG_DRAFT)
 
     assert result.verdict is Verdict.ESCALATED
@@ -69,8 +63,10 @@ def test_review_high_violation_remaining_requires_block() -> None:
     assert result.remaining[0].status is RuleStatus.VIOLATION
 
 
-def test_repaired_high_violation_is_accepted() -> None:
-    engine, fixer = _real()
+def test_repaired_high_violation_is_accepted(
+    shipped_engine_fixer: tuple[Engine, Fixer],
+) -> None:
+    engine, fixer = shipped_engine_fixer
     result = review(
         engine,
         fixer,
@@ -87,8 +83,10 @@ def test_repaired_high_violation_is_accepted() -> None:
     assert internal.status is RuleStatus.VIOLATION
 
 
-def test_review_dict_schema() -> None:
-    engine, fixer = _real()
+def test_review_dict_schema(
+    shipped_engine_fixer: tuple[Engine, Fixer],
+) -> None:
+    engine, fixer = shipped_engine_fixer
     payload = review(engine, fixer, CODE_DRAFT).to_dict()
     assert set(payload) == {
         "draft",

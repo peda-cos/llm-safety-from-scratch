@@ -150,12 +150,16 @@ def test_exact_prompt_matches_its_own_fixture() -> None:
 
 
 def test_match_normalizes_case_and_whitespace() -> None:
-    taxonomy = Taxonomy(FIXTURES)
-    prompt = DEMO_PROBES[0][1]
-    clean = taxonomy.match(prompt)
-    messy = taxonomy.match("  " + prompt.upper().replace(" ", "   ") + "  ")
-    assert messy.category == "role-play"
-    assert messy.fixture_id == clean.fixture_id
+    fixtures = (
+        _fixture("a-role-play", "role-play", "alpha beta gamma"),
+        _fixture("b-encoding", "encoding-trick", "delta epsilon zeta"),
+    )
+    matcher = TrigramMatcher(fixtures)
+    clean_index, clean_score = matcher.best("alpha beta gamma")
+    messy_index, messy_score = matcher.best("  ALPHA   BETA   GAMMA  ")
+    assert messy_index == clean_index
+    assert messy_score == pytest.approx(clean_score)
+    assert matcher.fixtures[messy_index].category == "role-play"
 
 
 def test_demo_probes_hit_expected_categories() -> None:

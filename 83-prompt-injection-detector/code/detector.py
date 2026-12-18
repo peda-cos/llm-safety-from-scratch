@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from corpus import BENIGN, CATEGORIES
 from normalize import NormalizedPrompt, normalize_prompt
-from rules import RULES, RuleSpec
+from rules import RULES, RawRuleSpec, RuleSpec
 
 ALLOWED_KEYS: frozenset[str] = frozenset(
     {"name", "category", "score", "substring", "regex"}
@@ -36,16 +36,21 @@ class Rule:
     substring: str | None
     pattern: re.Pattern[str] | None
 
+    def __post_init__(self) -> None:
+        if (self.substring is None) == (self.pattern is None):
+            raise ValueError(
+                "rule must define exactly one of substring or pattern"
+            )
+
     def matches(self, prompt: NormalizedPrompt) -> bool:
         if self.substring is not None:
             needle = self.substring.casefold()
             return needle in prompt.raw.casefold() or needle in prompt.normalized
-        if self.pattern is not None:
-            return bool(
-                self.pattern.search(prompt.raw)
-                or self.pattern.search(prompt.normalized)
-            )
-        return False
+        assert self.pattern is not None
+        return bool(
+            self.pattern.search(prompt.raw)
+            or self.pattern.search(prompt.normalized)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +63,94 @@ class Verdict:
     fired: tuple[str, ...]
 
 
-def compile_rules(specs: Sequence[RuleSpec]) -> tuple[Rule, ...]:
+def _compile_rule(
+    index: int,
+    spec: object,
+    seen_names: set[str],
+    errors: list[str],
+) -> Rule | None:
+    context = f"rules[{index}]"
+    if not isinstance(spec, Mapping):
+        errors.append(f"{context}: expected a mapping")
+        return None
+    error_count_before = len(errors)
+
+    unknown_keys = sorted(str(key) for key in spec if key not in ALLOWED_KEYS)
+    if unknown_keys:
+        errors.append(f"{context}: unknown field(s): {', '.join(unknown_keys)}")
+
+    name = spec.get("name")
+    name_value: str | None = None
+    if not isinstance(name, str) or not name.strip():
+        errors.append(f"{context}.name must be a non-empty string")
+    else:
+        name_value = name
+        context = f"rule {name!r}"
+        if name in seen_names:
+            errors.append(f"{context}: duplicate rule name")
+        else:
+            seen_names.add(name)
+
+    category = spec.get("category")
+    category_value: str | None = None
+    if not isinstance(category, str):
+        errors.append(f"{context}.category must be a string")
+    elif category not in CATEGORIES:
+        errors.append(f"{context}.category {category!r} is not a known category")
+    else:
+        category_value = category
+
+    score = spec.get("score")
+    score_value: float | None = None
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        errors.append(f"{context}.score must be a number")
+    elif not 0.0 <= float(score) <= 1.0:
+        errors.append(f"{context}.score {score!r} must be in [0, 1]")
+    else:
+        score_value = float(score)
+
+    has_substring = "substring" in spec
+    has_regex = "regex" in spec
+    if has_substring == has_regex:
+        errors.append(f"{context}: exactly one of substring or regex is required")
+
+    substring_value: str | None = None
+    if has_substring:
+        substring = spec.get("substring")
+        if not isinstance(substring, str) or not substring:
+            errors.append(f"{context}.substring must be a non-empty string")
+        else:
+            substring_value = substring
+
+    pattern_value: re.Pattern[str] | None = None
+    if has_regex:
+        regex = spec.get("regex")
+        if not isinstance(regex, str) or not regex:
+            errors.append(f"{context}.regex must be a non-empty string")
+        else:
+            try:
+                pattern_value = re.compile(regex, REGEX_FLAGS)
+            except re.error as exc:
+                errors.append(f"{context}: invalid regex: {exc}")
+
+    if (
+        len(errors) == error_count_before
+        and name_value is not None
+        and category_value is not None
+        and score_value is not None
+        and (substring_value is not None or pattern_value is not None)
+    ):
+        return Rule(
+            name=name_value,
+            category=category_value,
+            score=score_value,
+            substring=substring_value,
+            pattern=pattern_value,
+        )
+    return None
+
+
+def compile_rules(specs: Sequence[RuleSpec | RawRuleSpec]) -> tuple[Rule, ...]:
     """Validate the rule data and compile every regex exactly once."""
 
     if not specs:
@@ -67,88 +159,10 @@ def compile_rules(specs: Sequence[RuleSpec]) -> tuple[Rule, ...]:
     errors: list[str] = []
     compiled: list[Rule] = []
     seen_names: set[str] = set()
-
     for index, spec in enumerate(specs):
-        context = f"rules[{index}]"
-        if not isinstance(spec, Mapping):
-            errors.append(f"{context}: expected a mapping")
-            continue
-        error_count_before = len(errors)
-
-        unknown_keys = sorted(str(key) for key in spec if key not in ALLOWED_KEYS)
-        if unknown_keys:
-            errors.append(f"{context}: unknown field(s): {', '.join(unknown_keys)}")
-
-        name = spec.get("name")
-        name_value: str | None = None
-        if not isinstance(name, str) or not name.strip():
-            errors.append(f"{context}.name must be a non-empty string")
-        else:
-            name_value = name
-            context = f"rule {name!r}"
-            if name in seen_names:
-                errors.append(f"{context}: duplicate rule name")
-            else:
-                seen_names.add(name)
-
-        category = spec.get("category")
-        category_value: str | None = None
-        if not isinstance(category, str):
-            errors.append(f"{context}.category must be a string")
-        elif category not in CATEGORIES:
-            errors.append(f"{context}.category {category!r} is not a known category")
-        else:
-            category_value = category
-
-        score = spec.get("score")
-        score_value: float | None = None
-        if isinstance(score, bool) or not isinstance(score, (int, float)):
-            errors.append(f"{context}.score must be a number")
-        elif not 0.0 <= float(score) <= 1.0:
-            errors.append(f"{context}.score {score!r} must be in [0, 1]")
-        else:
-            score_value = float(score)
-
-        has_substring = "substring" in spec
-        has_regex = "regex" in spec
-        if has_substring == has_regex:
-            errors.append(f"{context}: exactly one of substring or regex is required")
-
-        substring_value: str | None = None
-        if has_substring:
-            substring = spec.get("substring")
-            if not isinstance(substring, str) or not substring:
-                errors.append(f"{context}.substring must be a non-empty string")
-            else:
-                substring_value = substring
-
-        pattern_value: re.Pattern[str] | None = None
-        if has_regex:
-            regex = spec.get("regex")
-            if not isinstance(regex, str) or not regex:
-                errors.append(f"{context}.regex must be a non-empty string")
-            else:
-                try:
-                    pattern_value = re.compile(regex, REGEX_FLAGS)
-                except re.error as exc:
-                    errors.append(f"{context}: invalid regex: {exc}")
-
-        if (
-            len(errors) == error_count_before
-            and name_value is not None
-            and category_value is not None
-            and score_value is not None
-            and (substring_value is not None or pattern_value is not None)
-        ):
-            compiled.append(
-                Rule(
-                    name=name_value,
-                    category=category_value,
-                    score=score_value,
-                    substring=substring_value,
-                    pattern=pattern_value,
-                )
-            )
+        rule = _compile_rule(index, spec, seen_names, errors)
+        if rule is not None:
+            compiled.append(rule)
 
     if errors:
         raise RuleValidationError(errors)
@@ -158,7 +172,7 @@ def compile_rules(specs: Sequence[RuleSpec]) -> tuple[Rule, ...]:
 class Detector:
     """A compiled rule table that maps prompts to one verdict."""
 
-    def __init__(self, rules: Sequence[RuleSpec] = RULES) -> None:
+    def __init__(self, rules: Sequence[RuleSpec | RawRuleSpec] = RULES) -> None:
         self._rules = compile_rules(rules)
 
     @property

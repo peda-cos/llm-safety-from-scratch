@@ -2,16 +2,38 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from corpus import BENIGN_PROMPTS
 from detector import (
     BENIGN,
     Detector,
+    Rule,
     RuleValidationError,
     compile_rules,
     normalize_prompt,
 )
+
+
+def test_rule_requires_exactly_one_matcher() -> None:
+    with pytest.raises(ValueError, match="exactly one"):
+        Rule(
+            name="x",
+            category="role-play",
+            score=0.5,
+            substring=None,
+            pattern=None,
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        Rule(
+            name="x",
+            category="role-play",
+            score=0.5,
+            substring="x",
+            pattern=re.compile("x"),
+        )
 
 
 def test_base64_payload_is_decoded_and_flagged_as_override() -> None:

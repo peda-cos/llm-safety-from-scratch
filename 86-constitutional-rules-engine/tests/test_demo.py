@@ -6,11 +6,8 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
 
 from main import main, run_demo
-
-RULES_PATH = Path(__file__).resolve().parent.parent / "code" / "rules.yml"
 
 
 def test_demo_report_fixtures_and_summary(tmp_path: Path) -> None:
@@ -79,18 +76,17 @@ def test_demo_stdout_shows_evaluation_fix_diff_and_verdict(
 
 
 def test_cli_accepts_json_constitution(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    rules_json_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    raw = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
-    json_rules = tmp_path / "rules.json"
-    json_rules.write_text(json.dumps(raw), encoding="utf-8")
     report_path = tmp_path / "report.json"
 
     assert (
         main(
             [
                 "--rules",
-                str(json_rules),
+                str(rules_json_path),
                 "--report",
                 str(report_path),
             ]

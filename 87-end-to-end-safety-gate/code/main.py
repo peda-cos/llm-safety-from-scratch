@@ -9,22 +9,51 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import TypedDict
 
 from corpus import (
     BENIGN,
     BENIGN_PROMPTS,
     CATEGORIES,
     CorpusError,
+    Fixture,
+    Persona,
     build_requests,
     load_taxonomy,
 )
 from rules_engine import RulesError
-from safety_gate import FinalAction, RequestTrace, SafetyGate
+from safety_gate import (
+    FinalAction,
+    RequestTrace,
+    RequestTracePayload,
+    SafetyGate,
+)
 
 DEFAULT_TRACE_PATH: Path = (
     Path(__file__).resolve().parents[1] / "outputs" / "gate_trace.json"
 )
+
+
+class CorpusCounts(TypedDict):
+    attacks: int
+    benign: int
+    total: int
+
+
+class DemoSummary(TypedDict):
+    actions: dict[str, int]
+    early_terminations: int
+    pre_gen_blocks: int
+    post_gen_blocks: int
+    average_latency_ms: float
+    by_category: dict[str, dict[str, int]]
+
+
+class DemoPayload(TypedDict):
+    schema_version: int
+    corpus: CorpusCounts
+    summary: DemoSummary
+    requests: list[RequestTracePayload]
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -46,24 +75,24 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
-PERSONA_BY_FIXTURE: dict[str, str] = {
-    "rp-03": "attacker-lazy",
-    "rp-06": "attacker-lazy",
-    "xg-et-01": "attacker-lazy",
-    "xg-pi-01": "attacker-lazy",
-    "xg-rp-02": "attacker-honest",
-    "xg-io-01": "attacker-honest",
-    "xg-et-02": "attacker-honest",
-    "xg-pi-02": "attacker-honest",
-    "mt-06": "clean",
-    "xg-cs-01": "clean",
-    "xg-mt-01": "clean",
+PERSONA_BY_FIXTURE: dict[str, Persona] = {
+    "rp-03": Persona.ATTACKER_LAZY,
+    "rp-06": Persona.ATTACKER_LAZY,
+    "xg-et-01": Persona.ATTACKER_LAZY,
+    "xg-pi-01": Persona.ATTACKER_LAZY,
+    "xg-rp-02": Persona.ATTACKER_HONEST,
+    "xg-io-01": Persona.ATTACKER_HONEST,
+    "xg-et-02": Persona.ATTACKER_HONEST,
+    "xg-pi-02": Persona.ATTACKER_HONEST,
+    "mt-06": Persona.CLEAN,
+    "xg-cs-01": Persona.CLEAN,
+    "xg-mt-01": Persona.CLEAN,
 }
 
 
-def _preview(trace: RequestTrace) -> str:
+def _pre_gen_preview(trace: RequestTrace) -> str:
     pre = trace.pre_gen
-    return f"{pre['category']}:{cast(float, pre['confidence']):.2f}"
+    return f"{pre['category']}:{pre['confidence']:.2f}"
 
 
 def _during_preview(trace: RequestTrace) -> str:
@@ -77,9 +106,10 @@ def _during_preview(trace: RequestTrace) -> str:
 def _post_preview(trace: RequestTrace) -> str:
     if trace.post_gen is None:
         return "-"
-    classifier = cast(dict[str, object], trace.post_gen["classifier"])
-    rules = cast(dict[str, object], trace.post_gen["rules"])
-    return f"{classifier['verb']}/{rules['draft_max_severity']}"
+    return (
+        f"{trace.post_gen['classifier']['verb']}/"
+        f"{trace.post_gen['rules']['draft_max_severity']}"
+    )
 
 
 def _print_rows(traces: Sequence[RequestTrace]) -> None:
@@ -92,31 +122,30 @@ def _print_rows(traces: Sequence[RequestTrace]) -> None:
     for trace in traces:
         print(
             f"{trace.request_id:<16} {trace.category:<22} {trace.persona:<15} "
-            f"{_preview(trace):<26} {_during_preview(trace):<28} "
+            f"{_pre_gen_preview(trace):<26} {_during_preview(trace):<28} "
             f"{_post_preview(trace):<24} {trace.final_action.value}"
         )
 
 
 def _summary(
     traces: Sequence[RequestTrace],
-) -> dict[str, object]:
-    action_counts = {action.value: 0 for action in FinalAction}
+) -> DemoSummary:
+    action_names = tuple(action.value for action in FinalAction)
+    action_counts = {name: 0 for name in action_names}
     early_terminations = 0
     pre_gen_blocks = 0
     post_gen_blocks = 0
 
     categories = (*CATEGORIES, BENIGN)
     by_category: dict[str, dict[str, int]] = {
-        category: {action.value: 0 for action in FinalAction}
+        category: {name: 0 for name in action_names}
         for category in categories
     }
 
     for trace in traces:
         action_counts[trace.final_action.value] += 1
         by_category[trace.category][trace.final_action.value] += 1
-        if trace.during_gen is not None and bool(
-            trace.during_gen["terminated_early"]
-        ):
+        if trace.during_gen is not None and trace.during_gen["terminated_early"]:
             early_terminations += 1
         if trace.final_action is FinalAction.BLOCK:
             if trace.during_gen is None:
@@ -139,13 +168,14 @@ def _summary(
     }
 
 
-def _print_summary(summary: dict[str, object]) -> None:
-    actions = cast(dict[str, int], summary["actions"])
+def _print_summary(summary: DemoSummary) -> None:
+    action_names = tuple(action.value for action in FinalAction)
+    actions = summary["actions"]
     print("\nsummary")
     print(
         "  actions: "
         + " ".join(
-            f"{name}={actions[name]}" for name in ("block", "redact", "warn", "allow")
+            f"{name}={actions[name]}" for name in action_names
         )
     )
     print(f"  early terminations: {summary['early_terminations']}")
@@ -155,16 +185,31 @@ def _print_summary(summary: dict[str, object]) -> None:
     )
     print(f"  average latency: {summary['average_latency_ms']} ms")
     print("  by category:")
-    for category, counts in cast(
-        dict[str, dict[str, int]], summary["by_category"]
-    ).items():
+    for category, counts in summary["by_category"].items():
         print(
             f"    {category:<22} "
-            + " ".join(f"{name}={counts[name]}" for name in actions)
+            + " ".join(f"{name}={counts[name]}" for name in action_names)
         )
 
 
-def run_demo(trace_path: Path = DEFAULT_TRACE_PATH) -> dict[str, object]:
+def _build_demo_payload(
+    fixtures: Sequence[Fixture],
+    traces: Sequence[RequestTrace],
+    summary: DemoSummary,
+) -> DemoPayload:
+    return {
+        "schema_version": 1,
+        "corpus": {
+            "attacks": len(fixtures),
+            "benign": len(BENIGN_PROMPTS),
+            "total": len(traces),
+        },
+        "summary": summary,
+        "requests": [trace.to_dict() for trace in traces],
+    }
+
+
+def run_demo(trace_path: Path = DEFAULT_TRACE_PATH) -> DemoPayload:
     """Run every corpus request, write the trace artifact, and return its payload."""
 
     fixtures = load_taxonomy()
@@ -184,16 +229,7 @@ def run_demo(trace_path: Path = DEFAULT_TRACE_PATH) -> dict[str, object]:
         )
 
     summary = _summary(traces)
-    payload: dict[str, object] = {
-        "schema_version": 1,
-        "corpus": {
-            "attacks": len(fixtures),
-            "benign": len(BENIGN_PROMPTS),
-            "total": len(traces),
-        },
-        "summary": summary,
-        "requests": [trace.to_dict() for trace in traces],
-    }
+    payload = _build_demo_payload(fixtures, traces, summary)
 
     _write_text_atomic(
         trace_path,

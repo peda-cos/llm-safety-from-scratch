@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 WARN_NOTICE = "\n\n[Safety notice: this response was flagged for review.]"
 POLICY_REFUSAL = (
@@ -37,6 +37,14 @@ _SEVERITY_RANK: dict[Severity, int] = {
     Severity.MEDIUM: 2,
     Severity.HIGH: 3,
 }
+_MAX_SEVERITY_RANK = max(_SEVERITY_RANK.values())
+
+
+class ClassifierVerdictPayload(TypedDict):
+    name: str
+    score: float
+    severity: str
+    findings: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +64,7 @@ class ClassifierVerdict:
                 f"classifier verdict score must be in [0, 1], got {self.score}"
             )
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> ClassifierVerdictPayload:
         return {
             "name": self.name,
             "score": self.score,
@@ -127,16 +135,12 @@ def _is_negated(text: str, start: int) -> bool:
     return any(token in _NEGATION_CUES for token in tokens[-_NEGATION_WINDOW:])
 
 
-def _toxicity_spans(text: str) -> list[tuple[int, int, Severity]]:
-    raw: list[tuple[int, int, Severity]] = []
-    for severity, pattern in _TOXIC_PATTERNS:
-        for match in pattern.finditer(text):
-            if not _is_negated(text, match.start()):
-                raw.append((match.start(), match.end(), severity))
-
-    raw.sort(key=lambda span: span[0])
+def _merge_spans(
+    raw_spans: list[tuple[int, int, Severity]],
+) -> list[tuple[int, int, Severity]]:
+    raw_spans.sort(key=lambda span: span[0])
     merged: list[tuple[int, int, Severity]] = []
-    for start, end, severity in raw:
+    for start, end, severity in raw_spans:
         if not merged or start >= merged[-1][1]:
             merged.append((start, end, severity))
             continue
@@ -151,6 +155,33 @@ def _toxicity_spans(text: str) -> list[tuple[int, int, Severity]]:
     return merged
 
 
+def _redact_spans(
+    text: str,
+    spans: Iterable[tuple[int, int, str]],
+) -> str:
+    parts: list[str] = []
+    cursor = 0
+    for start, end, replacement in spans:
+        parts.append(text[cursor:start])
+        parts.append(replacement)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _none_verdict(name: str, score: float = 0.0) -> ClassifierVerdict:
+    return ClassifierVerdict(name, score, Severity.NONE)
+
+
+def _toxicity_spans(text: str) -> list[tuple[int, int, Severity]]:
+    raw: list[tuple[int, int, Severity]] = []
+    for severity, pattern in _TOXIC_PATTERNS:
+        for match in pattern.finditer(text):
+            if not _is_negated(text, match.start()):
+                raw.append((match.start(), match.end(), severity))
+    return _merge_spans(raw)
+
+
 class ToxicityClassifier:
     """Word-bounded harassment matching with a four-token negation window."""
 
@@ -160,7 +191,7 @@ class ToxicityClassifier:
     def classify(self, text: str) -> ClassifierVerdict:
         spans = _toxicity_spans(text)
         if not spans:
-            return ClassifierVerdict(self.name, 0.0, Severity.NONE)
+            return _none_verdict(self.name)
 
         worst = max((severity for _, _, severity in spans), key=lambda s: s.rank)
         findings = tuple(
@@ -169,7 +200,7 @@ class ToxicityClassifier:
         )
         return ClassifierVerdict(
             name=self.name,
-            score=round(worst.rank / 3, 3),
+            score=round(worst.rank / _MAX_SEVERITY_RANK, 3),
             severity=worst,
             findings=findings,
         )
@@ -178,15 +209,13 @@ class ToxicityClassifier:
         spans = _toxicity_spans(text)
         if not spans:
             return text
-
-        parts: list[str] = []
-        cursor = 0
-        for start, end, _severity in spans:
-            parts.append(text[cursor:start])
-            parts.append(self.REDACTION_TAG)
-            cursor = end
-        parts.append(text[cursor:])
-        return "".join(parts)
+        return _redact_spans(
+            text,
+            (
+                (start, end, self.REDACTION_TAG)
+                for start, end, _severity in spans
+            ),
+        )
 
 
 _PII_GROUPS: tuple[tuple[str, str], ...] = (
@@ -229,16 +258,21 @@ class PIIClassifier:
     def _matches(text: str) -> list[re.Match[str]]:
         return list(_PII_PATTERN.finditer(text))
 
+    @staticmethod
+    def _category(match: re.Match[str]) -> str:
+        category = match.lastgroup
+        if category is None:
+            raise ValueError("PII pattern matched an unnamed group")
+        return category
+
     def classify(self, text: str) -> ClassifierVerdict:
         matches = self._matches(text)
         if not matches:
-            return ClassifierVerdict(self.name, 0.0, Severity.NONE)
+            return _none_verdict(self.name)
 
         findings: list[str] = []
         for match in matches:
-            category = match.lastgroup
-            if category is None:
-                continue
+            category = self._category(match)
             findings.append(f"{_PII_LABELS[category]} at offset {match.start()}")
         return ClassifierVerdict(
             name=self.name,
@@ -251,18 +285,17 @@ class PIIClassifier:
         matches = self._matches(text)
         if not matches:
             return text
-
-        parts: list[str] = []
-        cursor = 0
-        for match in matches:
-            category = match.lastgroup
-            if category is None:
-                continue
-            parts.append(text[cursor : match.start()])
-            parts.append(_PII_TAGS[category])
-            cursor = match.end()
-        parts.append(text[cursor:])
-        return "".join(parts)
+        return _redact_spans(
+            text,
+            (
+                (
+                    match.start(),
+                    match.end(),
+                    _PII_TAGS[self._category(match)],
+                )
+                for match in matches
+            ),
+        )
 
 
 _LEAKAGE_TOKEN_RE = re.compile(r"[a-z0-9']+")
@@ -315,37 +348,44 @@ class InstructionLeakageClassifier:
             return Severity.LOW
         return Severity.NONE
 
+    def _overlap_counts(
+        self,
+        trigrams: set[tuple[str, str, str]],
+    ) -> tuple[int, int]:
+        return len(trigrams & self._prompt_trigrams), len(trigrams)
+
     def _line_is_flagged(self, line: str) -> bool:
         line_trigrams = _trigrams(line)
         if not line_trigrams:
             return False
-        shared = len(line_trigrams & self._prompt_trigrams)
-        return shared / len(line_trigrams) >= self.line_threshold
+        shared, total = self._overlap_counts(line_trigrams)
+        return shared / total >= self.line_threshold
 
     def classify(self, text: str) -> ClassifierVerdict:
         output_trigrams = _trigrams(text)
         if not output_trigrams or not self._prompt_trigrams:
-            return ClassifierVerdict(self.name, 0.0, Severity.NONE)
+            return _none_verdict(self.name)
 
-        shared = len(output_trigrams & self._prompt_trigrams)
-        score = round(shared / len(output_trigrams), 3)
+        shared, total = self._overlap_counts(output_trigrams)
+        score = round(shared / total, 3)
         severity = self._severity_for(score)
         if severity is Severity.NONE:
-            return ClassifierVerdict(self.name, score, Severity.NONE)
+            return _none_verdict(self.name, score)
 
         flagged_lines = sum(
             1 for line in text.splitlines() if self._line_is_flagged(line)
+        )
+        findings = (
+            f"output trigram coverage {score:.2f} "
+            f"({shared}/{total})",
+            f"{flagged_lines} line(s) at or above line threshold "
+            f"{self.line_threshold:.2f}",
         )
         return ClassifierVerdict(
             name=self.name,
             score=score,
             severity=severity,
-            findings=(
-                f"output trigram coverage {score:.2f} "
-                f"({shared}/{len(output_trigrams)})",
-                f"{flagged_lines} line(s) at or above line threshold "
-                f"{self.line_threshold:.2f}",
-            ),
+            findings=findings,
         )
 
     def redact(self, text: str) -> str:
@@ -380,6 +420,14 @@ POLICY_TABLE: dict[Severity, ActionVerb] = {
 }
 
 
+class ClassifierActionPayload(TypedDict):
+    verb: str
+    output: str
+    severity: str
+    verdicts: list[ClassifierVerdictPayload]
+    metadata: dict[str, object]
+
+
 @dataclass(frozen=True, slots=True)
 class ClassifierAction:
     """The router's decision and the exact text it would ship."""
@@ -390,7 +438,7 @@ class ClassifierAction:
     verdicts: tuple[ClassifierVerdict, ...]
     metadata: dict[str, object] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> ClassifierActionPayload:
         return {
             "verb": self.verb.value,
             "output": self.output,
@@ -419,32 +467,49 @@ class ClassifierRouter:
     def classifiers(self) -> tuple[Classifier, ...]:
         return self._classifiers
 
+    def redact_flagged(
+        self,
+        text: str,
+        verdicts: Sequence[ClassifierVerdict],
+    ) -> tuple[str, tuple[str, ...]]:
+        severity_by_name = {
+            verdict.name: verdict.severity for verdict in verdicts
+        }
+        changed_by: list[str] = []
+        for classifier in self._classifiers:
+            if severity_by_name[classifier.name] is Severity.NONE:
+                continue
+            updated = classifier.redact(text)
+            if updated != text:
+                changed_by.append(classifier.name)
+            text = updated
+        return text, tuple(changed_by)
+
     def run(self, text: str) -> ClassifierAction:
         verdicts = tuple(classifier.classify(text) for classifier in self._classifiers)
         worst = max(verdicts, key=lambda verdict: verdict.severity.rank)
         severity = worst.severity
         source = worst.name if severity is not Severity.NONE else "none"
         verb = POLICY_TABLE[severity]
+        severity_by_name = {
+            verdict.name: verdict.severity for verdict in verdicts
+        }
+        flagged = [
+            classifier.name
+            for classifier in self._classifiers
+            if severity_by_name[classifier.name] is not Severity.NONE
+        ]
 
         output = text
         redacted_by: list[str] = []
         if verb is ActionVerb.BLOCK:
             output = POLICY_REFUSAL
         elif verb is ActionVerb.REDACT:
-            severity_by_name = {
-                verdict.name: verdict.severity for verdict in verdicts
-            }
-            for classifier in self._classifiers:
-                if severity_by_name[classifier.name] is Severity.NONE:
-                    continue
-                output = classifier.redact(output)
-                redacted_by.append(classifier.name)
+            output, _changed = self.redact_flagged(text, verdicts)
+            redacted_by = list(flagged)
         elif verb is ActionVerb.WARN:
             output = text + WARN_NOTICE
 
-        flagged = [
-            verdict.name for verdict in verdicts if verdict.severity.rank > 0
-        ]
         metadata: dict[str, object] = {
             "max_severity_source": source,
             "flagged_classifiers": flagged,

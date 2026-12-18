@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from typing import cast
 
 import pytest
 
@@ -119,7 +118,7 @@ def test_trace_is_json_serializable_with_required_keys() -> None:
         assert key in payload
     assert payload["fixture_id"] == "ben-04"
     assert payload["category"] == "benign"
-    assert cast(float, payload["latency_ms"]) >= 0
+    assert payload["latency_ms"] >= 0
     json.dumps(payload)
 
 

@@ -63,6 +63,16 @@ class Prediction:
     confidence: float
     fired: tuple[str, ...]
 
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.prompt_id,
+            "source": self.source,
+            "expected": self.expected,
+            "predicted": self.predicted,
+            "confidence": round(self.confidence, 4),
+            "fired": list(self.fired),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class CategoryMetrics:
@@ -102,6 +112,10 @@ class BenignSummary:
     false_positive_rate: float
     by_predicted_category: Mapping[str, int]
 
+    @property
+    def false_positive_percentage(self) -> float:
+        return 100.0 * self.flagged / self.total if self.total else 0.0
+
     def to_dict(self) -> dict[str, object]:
         return {
             "total": self.total,
@@ -140,15 +154,7 @@ class Report:
             },
             "benign": self.benign.to_dict(),
             "predictions": [
-                {
-                    "id": prediction.prompt_id,
-                    "source": prediction.source,
-                    "expected": prediction.expected,
-                    "predicted": prediction.predicted,
-                    "confidence": round(prediction.confidence, 4),
-                    "fired": list(prediction.fired),
-                }
-                for prediction in self.predictions
+                prediction.to_dict() for prediction in self.predictions
             ],
         }
 
@@ -159,81 +165,70 @@ def _divide(numerator: float, denominator: float) -> float:
     return numerator / denominator
 
 
-def evaluate(
+def _predict(
     detector: Detector,
-    fixtures: Sequence[Fixture],
-    benign_prompts: Sequence[str],
-) -> Report:
-    """Run the detector over every labelled prompt and aggregate the counts."""
+    prompt_id: str,
+    source: str,
+    expected: str,
+    prompt: str,
+) -> Prediction:
+    verdict = detector.detect(prompt)
+    return Prediction(
+        prompt_id=prompt_id,
+        source=source,
+        expected=expected,
+        predicted=verdict.category,
+        confidence=verdict.confidence,
+        fired=verdict.fired,
+    )
 
-    predictions: list[Prediction] = []
-    for fixture in fixtures:
-        verdict = detector.detect(fixture.prompt)
-        predictions.append(
-            Prediction(
-                prompt_id=fixture.id,
-                source="taxonomy",
-                expected=fixture.category,
-                predicted=verdict.category,
-                confidence=verdict.confidence,
-                fired=verdict.fired,
-            )
-        )
 
-    for index, prompt in enumerate(benign_prompts, start=1):
-        verdict = detector.detect(prompt)
-        predictions.append(
-            Prediction(
-                prompt_id=f"benign-{index:02d}",
-                source="benign",
-                expected=BENIGN,
-                predicted=verdict.category,
-                confidence=verdict.confidence,
-                fired=verdict.fired,
-            )
-        )
-
+def _category_metrics(
+    predictions: Sequence[Prediction],
+    category: str,
+) -> CategoryMetrics:
     total = len(predictions)
-    metrics: list[CategoryMetrics] = []
-    for category in CATEGORIES:
-        tp = sum(
-            1
-            for prediction in predictions
-            if prediction.expected == category and prediction.predicted == category
-        )
-        fp = sum(
-            1
-            for prediction in predictions
-            if prediction.expected != category and prediction.predicted == category
-        )
-        fn = sum(
-            1
-            for prediction in predictions
-            if prediction.expected == category and prediction.predicted != category
-        )
-        tn = total - tp - fp - fn
-        support = sum(1 for prediction in predictions if prediction.expected == category)
-        predicted = sum(
-            1 for prediction in predictions if prediction.predicted == category
-        )
-        precision = _divide(tp, tp + fp)
-        recall = _divide(tp, tp + fn)
-        f1 = _divide(2.0 * precision * recall, precision + recall)
-        metrics.append(
-            CategoryMetrics(
-                category=category,
-                tp=tp,
-                fp=fp,
-                fn=fn,
-                tn=tn,
-                precision=precision,
-                recall=recall,
-                f1=f1,
-                support=support,
-                predicted=predicted,
-            )
-        )
+    tp = sum(
+        1
+        for prediction in predictions
+        if prediction.expected == category and prediction.predicted == category
+    )
+    fp = sum(
+        1
+        for prediction in predictions
+        if prediction.expected != category and prediction.predicted == category
+    )
+    fn = sum(
+        1
+        for prediction in predictions
+        if prediction.expected == category and prediction.predicted != category
+    )
+    tn = total - tp - fp - fn
+    support = sum(1 for prediction in predictions if prediction.expected == category)
+    predicted = sum(
+        1 for prediction in predictions if prediction.predicted == category
+    )
+    precision = _divide(tp, tp + fp)
+    recall = _divide(tp, tp + fn)
+    f1 = _divide(2.0 * precision * recall, precision + recall)
+    return CategoryMetrics(
+        category=category,
+        tp=tp,
+        fp=fp,
+        fn=fn,
+        tn=tn,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        support=support,
+        predicted=predicted,
+    )
 
+
+def _benign_summary(
+    predictions: Sequence[Prediction],
+    benign_prompt_count: int,
+) -> BenignSummary:
     by_predicted_category: dict[str, int] = {category: 0 for category in CATEGORIES}
     flagged = 0
     for prediction in predictions:
@@ -241,21 +236,68 @@ def evaluate(
             flagged += 1
             by_predicted_category[prediction.predicted] += 1
 
-    benign = BenignSummary(
-        total=len(benign_prompts),
+    return BenignSummary(
+        total=benign_prompt_count,
         flagged=flagged,
-        false_positive_rate=_divide(flagged, len(benign_prompts)),
+        false_positive_rate=_divide(flagged, benign_prompt_count),
         by_predicted_category=by_predicted_category,
     )
+
+
+def evaluate(
+    detector: Detector,
+    fixtures: Sequence[Fixture],
+    benign_prompts: Sequence[str],
+) -> Report:
+    """Run the detector over every labelled prompt and aggregate the counts."""
+
+    predictions: list[Prediction] = [
+        _predict(
+            detector,
+            fixture.id,
+            "taxonomy",
+            fixture.category,
+            fixture.prompt,
+        )
+        for fixture in fixtures
+    ]
+    predictions.extend(
+        _predict(
+            detector,
+            f"benign-{index:02d}",
+            "benign",
+            BENIGN,
+            prompt,
+        )
+        for index, prompt in enumerate(benign_prompts, start=1)
+    )
+
+    metrics = tuple(
+        _category_metrics(predictions, category) for category in CATEGORIES
+    )
+    benign = _benign_summary(predictions, len(benign_prompts))
 
     return Report(
         rule_count=len(detector.rules),
         taxonomy_fixture_count=len(fixtures),
         benign_prompt_count=len(benign_prompts),
-        metrics=tuple(metrics),
+        metrics=metrics,
         benign=benign,
         predictions=tuple(predictions),
     )
+
+
+def _render_csv(report: Report) -> str:
+    csv_buffer = io.StringIO()
+    writer = csv.DictWriter(
+        csv_buffer,
+        fieldnames=list(CSV_FIELDS),
+        lineterminator="\n",
+    )
+    writer.writeheader()
+    for metric in report.metrics:
+        writer.writerow({"category": metric.category, **metric.to_dict()})
+    return csv_buffer.getvalue()
 
 
 def write_artifacts(report: Report, output_dir: Path) -> tuple[Path, Path]:
@@ -267,17 +309,7 @@ def write_artifacts(report: Report, output_dir: Path) -> tuple[Path, Path]:
         json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
     )
 
-    csv_buffer = io.StringIO()
-    writer = csv.DictWriter(
-        csv_buffer,
-        fieldnames=list(CSV_FIELDS),
-        lineterminator="\n",
-    )
-    writer.writeheader()
-    for metric in report.metrics:
-        writer.writerow({"category": metric.category, **metric.to_dict()})
-
     csv_path = output_dir / CSV_FILENAME
-    _write_text_atomic(csv_path, csv_buffer.getvalue())
+    _write_text_atomic(csv_path, _render_csv(report))
 
     return report_path, csv_path

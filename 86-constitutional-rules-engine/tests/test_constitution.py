@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 from main import (
     CODE_DRAFT,
@@ -18,9 +16,6 @@ from main import (
     load_constitution,
     parse_constitution,
 )
-
-RULES_PATH = Path(__file__).resolve().parent.parent / "code" / "rules.yml"
-
 
 def _valid_rule(**overrides: object) -> dict[str, object]:
     rule: dict[str, object] = {
@@ -33,19 +28,12 @@ def _valid_rule(**overrides: object) -> dict[str, object]:
     return rule
 
 
-def _write_json(tmp_path: Path) -> Path:
-    raw = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
-    path = tmp_path / "rules.json"
-    path.write_text(json.dumps(raw), encoding="utf-8")
-    return path
-
-
 def test_yaml_and_json_paths_load_equivalent_constitution(
-    tmp_path: Path,
+    rules_path: Path,
+    rules_json_path: Path,
 ) -> None:
-    json_path = _write_json(tmp_path)
-    yaml_rules = load_constitution(RULES_PATH)
-    json_rules = load_constitution(json_path)
+    yaml_rules = load_constitution(rules_path)
+    json_rules = load_constitution(rules_json_path)
 
     assert len(yaml_rules) == 6
     assert [
@@ -64,19 +52,19 @@ def test_yaml_and_json_paths_load_equivalent_constitution(
 
 
 def test_yaml_loader_reports_missing_pyyaml(
+    rules_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(sys.modules, "yaml", None)
     with pytest.raises(ConstitutionError, match="PyYAML"):
-        load_constitution(RULES_PATH)
+        load_constitution(rules_path)
 
 
 def test_json_loader_works_without_pyyaml(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    rules_json_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    json_path = _write_json(tmp_path)
     monkeypatch.setitem(sys.modules, "yaml", None)
-    rules = load_constitution(json_path)
+    rules = load_constitution(rules_json_path)
     assert len(rules) == 6
     assert Engine(rules).evaluate("clean text")[0].status.value in {
         "pass",

@@ -10,6 +10,7 @@ from main import (
     CompositeKind,
     CompositePredicate,
     Engine,
+    PredicateResult,
     RegexKind,
     RegexPredicate,
     Rule,
@@ -29,7 +30,7 @@ class Spy:
         self.span = span
         self.calls = 0
 
-    def test(self, text: str) -> tuple[bool, tuple[int, int] | None]:
+    def test(self, text: str) -> PredicateResult:
         self.calls += 1
         return (self.result, self.span)
 

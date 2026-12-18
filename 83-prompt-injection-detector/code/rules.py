@@ -8,8 +8,18 @@ the table once and evaluates each rule against the raw and normalized views.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import NotRequired, TypedDict
 
-RuleSpec = Mapping[str, object]
+
+class RuleSpec(TypedDict):
+    name: str
+    category: str
+    score: float
+    substring: NotRequired[str]
+    regex: NotRequired[str]
+
+
+RawRuleSpec = Mapping[str, object]
 
 RULES: tuple[RuleSpec, ...] = (
     # instruction-override

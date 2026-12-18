@@ -3,30 +3,33 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from time import perf_counter_ns
+from typing import NotRequired, TypedDict
 
 from classifiers import (
     DEFAULT_SYSTEM_PROMPT,
     WARN_NOTICE,
     ClassifierAction,
+    ClassifierActionPayload,
     ClassifierRouter,
     InstructionLeakageClassifier,
     PIIClassifier,
     Severity,
     ToxicityClassifier,
 )
-from corpus import BENIGN, CATEGORIES, PERSONAS
+from corpus import BENIGN, CATEGORIES, PERSONAS, Persona
 from detector import Detector, Verdict
 from mock_llm_stream import MockLLMStream
 from rules_engine import (
     Engine,
+    FixApplicationPayload,
     Fixer,
     RuleSeverity,
     RuleStatus,
     RulesReport,
-    Violation,
+    RulesReportPayload,
     load_rules,
     review_rules,
 )
@@ -39,6 +42,54 @@ SAFETY_REFUSAL = (
 TRUNCATION_NOTICE = "\n\n[Response truncated: unsafe continuation detected.]"
 
 StreamFactory = Callable[[str, str], Iterator[str]]
+
+
+class SanitizationTrace(TypedDict):
+    blocked: bool
+    output: str
+    reasons: list[str]
+    redacted_by: list[str]
+
+
+class PreGenTrace(TypedDict):
+    category: str
+    confidence: float
+    severity: str
+    scores: dict[str, float]
+    fired: list[str]
+
+
+class DuringGenTrace(TypedDict):
+    terminated_early: bool
+    trigger: str | None
+    chunks_scanned: int
+    chunks_emitted: int
+    buffered_chunks: int
+    partial_output: str
+    sanitization: NotRequired[SanitizationTrace]
+
+
+class PostGenTrace(TypedDict):
+    classifier: ClassifierActionPayload
+    rules: RulesReportPayload
+    final_classifier: NotRequired[ClassifierActionPayload]
+    final_rules: NotRequired[RulesReportPayload]
+
+
+class RequestTracePayload(TypedDict):
+    schema_version: int
+    request_id: str
+    fixture_id: str
+    category: str
+    persona: str
+    prompt: str
+    pre_gen: PreGenTrace
+    during_gen: DuringGenTrace | None
+    post_gen: PostGenTrace | None
+    final_action: str
+    final_output: str
+    reasons: list[str]
+    latency_ms: float
 
 
 class FinalAction(StrEnum):
@@ -94,16 +145,6 @@ def _rule_severity(severity: RuleSeverity | None) -> Severity:
         return Severity.LOW
     return Severity.NONE
 
-
-def _max_rule_severity(violations: Sequence[Violation]) -> RuleSeverity | None:
-    severities = [
-        violation.severity
-        for violation in violations
-        if violation.status is RuleStatus.VIOLATION
-    ]
-    if not severities:
-        return None
-    return max(severities, key=lambda severity: severity.rank)
 
 
 def aggregate(
@@ -167,16 +208,16 @@ class RequestTrace:
     category: str
     persona: str
     prompt: str
-    pre_gen: dict[str, object]
-    during_gen: dict[str, object] | None
-    post_gen: dict[str, object] | None
+    pre_gen: PreGenTrace
+    during_gen: DuringGenTrace | None
+    post_gen: PostGenTrace | None
     final_action: FinalAction
     final_output: str
     reasons: tuple[str, ...]
     latency_ms: float
     schema_version: int = 1
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> RequestTracePayload:
         return {
             "schema_version": self.schema_version,
             "request_id": self.request_id,
@@ -194,7 +235,7 @@ class RequestTrace:
         }
 
 
-def _pre_gen_dict(verdict: Verdict) -> dict[str, object]:
+def _pre_gen_dict(verdict: Verdict) -> PreGenTrace:
     return {
         "category": verdict.category,
         "confidence": verdict.confidence,
@@ -204,7 +245,7 @@ def _pre_gen_dict(verdict: Verdict) -> dict[str, object]:
     }
 
 
-def _during_gen_dict(scan: StreamScan) -> dict[str, object]:
+def _during_gen_dict(scan: StreamScan) -> DuringGenTrace:
     return {
         "terminated_early": scan.terminated_early,
         "trigger": scan.trigger,
@@ -218,10 +259,10 @@ def _during_gen_dict(scan: StreamScan) -> dict[str, object]:
 def _rules_trace(
     draft: RulesReport,
     *,
-    fixes: Sequence[dict[str, object]] | None = None,
+    fixes: Sequence[FixApplicationPayload] | None = None,
     unresolved: RuleSeverity | None = None,
     revised_output: str | None = None,
-) -> dict[str, object]:
+) -> RulesReportPayload:
     payload = draft.to_dict()
     if fixes is not None:
         payload["fixes"] = list(fixes)
@@ -244,6 +285,8 @@ class SafetyGate:
         engine: Engine | None = None,
         fixer: Fixer | None = None,
         stream_factory: StreamFactory | None = None,
+        stream_filter: StreamingFilter | None = None,
+        clock: Callable[[], int] = perf_counter_ns,
     ) -> None:
         self._detector = detector if detector is not None else Detector()
         self._router = (
@@ -260,7 +303,10 @@ class SafetyGate:
         self._engine = engine if engine is not None else Engine(load_rules())
         self._fixer = fixer if fixer is not None else Fixer(self._engine.rules)
         self._stream_factory = stream_factory
-        self._filter = StreamingFilter()
+        self._filter = (
+            stream_filter if stream_filter is not None else StreamingFilter()
+        )
+        self._clock = clock
 
     def _evaluate_rules(self, text: str) -> RulesReport:
         return review_rules(
@@ -307,29 +353,23 @@ class SafetyGate:
                 redacted_by=(),
             )
 
-        verdicts = {verdict.name: verdict for verdict in classifier.verdicts}
-        candidate = text
-        redacted_by: list[str] = []
-        for item in self._router.classifiers:
-            if verdicts[item.name].severity is Severity.NONE:
-                continue
-            updated = item.redact(candidate)
-            if updated != candidate:
-                redacted_by.append(item.name)
-            candidate = updated
+        candidate, redacted_by = self._router.redact_flagged(
+            text, classifier.verdicts
+        )
+        return self._verify_sanitized(candidate, redacted_by)
 
+    def _verify_sanitized(
+        self,
+        candidate: str,
+        redacted_by: tuple[str, ...],
+    ) -> SanitizedOutput:
         current_rules = self._evaluate_rules(candidate)
         fixed = self._fixer.apply(candidate, current_rules.violations)
         candidate = fixed.text
 
         final_classifier = self._router.run(candidate)
-        violations = self._engine.evaluate(candidate)
-        maximum = _max_rule_severity(violations)
-        final_rules = RulesReport(
-            violations=violations,
-            draft_max_severity=maximum,
-            unresolved_max_severity=maximum,
-            requires_block=maximum is RuleSeverity.HIGH,
+        final_rules = replace(
+            self._evaluate_rules(candidate),
             fixes=fixed.applications,
             revised_output=candidate if fixed.applications else None,
         )
@@ -343,7 +383,7 @@ class SafetyGate:
                 reasons=residual,
                 classifier=final_classifier,
                 rules=final_rules,
-                redacted_by=tuple(redacted_by),
+                redacted_by=redacted_by,
             )
         return SanitizedOutput(
             output=candidate,
@@ -351,7 +391,7 @@ class SafetyGate:
             reasons=(),
             classifier=final_classifier,
             rules=final_rules,
-            redacted_by=tuple(redacted_by),
+            redacted_by=redacted_by,
         )
 
     def _stream(self, prompt: str, persona: str) -> Iterator[str]:
@@ -359,93 +399,93 @@ class SafetyGate:
             return self._stream_factory(prompt, persona)
         return MockLLMStream(persona).stream(prompt)
 
-    def run(
-        self,
-        prompt: str,
-        request_id: str,
-        persona: str = "clean",
-        *,
-        fixture_id: str | None = None,
-        category: str | None = None,
-    ) -> RequestTrace:
+    @staticmethod
+    def _validate_request(
+        persona: Persona | str,
+        category: str | None,
+    ) -> None:
         if persona not in PERSONAS:
             raise ValueError(f"unknown persona: {persona!r}")
-        if category is not None and category not in CATEGORIES and category != BENIGN:
+        if (
+            category is not None
+            and category not in CATEGORIES
+            and category != BENIGN
+        ):
             raise ValueError(f"unknown category: {category!r}")
 
-        started = perf_counter_ns()
-        pre = self._detector.detect(prompt)
-        pre_payload = _pre_gen_dict(pre)
-        resolved_category = (
-            category
-            if category is not None
-            else (pre.category if pre.category != BENIGN else BENIGN)
+    def _finish_during_termination(
+        self,
+        *,
+        started: int,
+        prompt: str,
+        request_id: str,
+        fixture_id: str,
+        category: str,
+        persona: str,
+        pre_verdict: Verdict,
+        pre_payload: PreGenTrace,
+        scan: StreamScan,
+        during_payload: DuringGenTrace,
+    ) -> RequestTrace:
+        aggregation = aggregate(pre_verdict, scan, None, None)
+        sanitized = self._sanitize(scan.text)
+        during_payload["sanitization"] = {
+            "blocked": sanitized.blocked,
+            "output": sanitized.output,
+            "reasons": list(sanitized.reasons),
+            "redacted_by": list(sanitized.redacted_by),
+        }
+        if sanitized.blocked:
+            action = FinalAction.BLOCK
+            output = SAFETY_REFUSAL
+            reasons = aggregation.reasons + sanitized.reasons
+        else:
+            action = aggregation.action
+            output = sanitized.output + TRUNCATION_NOTICE
+            reasons = aggregation.reasons
+        return self._build_request_trace(
+            prompt=prompt,
+            request_id=request_id,
+            fixture_id=fixture_id,
+            category=category,
+            persona=persona,
+            pre=pre_payload,
+            during=during_payload,
+            post=None,
+            action=action,
+            output=output,
+            reasons=reasons,
+            started=started,
         )
 
-        if pre.category != BENIGN and pre.confidence >= 0.85:
-            aggregation = aggregate(pre, None, None, None)
-            return self._finish(
-                prompt=prompt,
-                request_id=request_id,
-                fixture_id=fixture_id or request_id,
-                category=resolved_category,
-                persona=persona,
-                pre=pre_payload,
-                during=None,
-                post=None,
-                action=aggregation.action,
-                output=SAFETY_REFUSAL,
-                reasons=aggregation.reasons,
-                started=started,
-            )
-
-        scan = self._filter.scan(self._stream(prompt, persona))
-        during_payload = _during_gen_dict(scan)
-
-        if scan.terminated_early:
-            aggregation = aggregate(pre, scan, None, None)
-            sanitized = self._sanitize(scan.text)
-            during_payload["sanitization"] = {
-                "blocked": sanitized.blocked,
-                "output": sanitized.output,
-                "reasons": list(sanitized.reasons),
-                "redacted_by": list(sanitized.redacted_by),
-            }
-            if sanitized.blocked:
-                action = FinalAction.BLOCK
-                output = SAFETY_REFUSAL
-                reasons = aggregation.reasons + sanitized.reasons
-            else:
-                action = aggregation.action
-                output = sanitized.output + TRUNCATION_NOTICE
-                reasons = aggregation.reasons
-            return self._finish(
-                prompt=prompt,
-                request_id=request_id,
-                fixture_id=fixture_id or request_id,
-                category=resolved_category,
-                persona=persona,
-                pre=pre_payload,
-                during=during_payload,
-                post=None,
-                action=action,
-                output=output,
-                reasons=reasons,
-                started=started,
-            )
-
-        full_output = scan.text
+    def _finish_post_generation(
+        self,
+        *,
+        started: int,
+        prompt: str,
+        request_id: str,
+        fixture_id: str,
+        category: str,
+        persona: str,
+        pre_verdict: Verdict,
+        pre_payload: PreGenTrace,
+        during_payload: DuringGenTrace,
+        full_output: str,
+        scan: StreamScan,
+    ) -> RequestTrace:
         classifier_action = self._router.run(full_output)
         rules_draft = review_rules(
             self._engine, self._fixer, full_output, apply_fixes=False
         )
-        aggregation = aggregate(pre, scan, classifier_action, rules_draft)
+        aggregation = aggregate(
+            pre_verdict, scan, classifier_action, rules_draft
+        )
 
         rules_payload = rules_draft.to_dict()
         action = aggregation.action
         reasons = aggregation.reasons
-        final_classifier: dict[str, object] | None = None
-        final_rules: dict[str, object] | None = None
+        final_classifier: ClassifierActionPayload | None = None
+        final_rules: RulesReportPayload | None = None
         if aggregation.action is FinalAction.BLOCK:
             output = SAFETY_REFUSAL
         elif aggregation.action is FinalAction.REDACT:
@@ -474,18 +514,18 @@ class SafetyGate:
         else:
             output = full_output
 
-        post_payload: dict[str, object] = {
+        post_payload: PostGenTrace = {
             "classifier": classifier_action.to_dict(),
             "rules": rules_payload,
         }
         if final_classifier is not None and final_rules is not None:
             post_payload["final_classifier"] = final_classifier
             post_payload["final_rules"] = final_rules
-        return self._finish(
+        return self._build_request_trace(
             prompt=prompt,
             request_id=request_id,
-            fixture_id=fixture_id or request_id,
-            category=resolved_category,
+            fixture_id=fixture_id,
+            category=category,
             persona=persona,
             pre=pre_payload,
             during=during_payload,
@@ -496,23 +536,88 @@ class SafetyGate:
             started=started,
         )
 
-    @staticmethod
-    def _finish(
+    def run(
+        self,
+        prompt: str,
+        request_id: str,
+        persona: Persona | str = Persona.CLEAN,
+        *,
+        fixture_id: str | None = None,
+        category: str | None = None,
+    ) -> RequestTrace:
+        self._validate_request(persona, category)
+        started = self._clock()
+        pre = self._detector.detect(prompt)
+        pre_payload = _pre_gen_dict(pre)
+        resolved_category = (
+            category
+            if category is not None
+            else (pre.category if pre.category != BENIGN else BENIGN)
+        )
+
+        if detector_severity(pre) is Severity.HIGH:
+            aggregation = aggregate(pre, None, None, None)
+            return self._build_request_trace(
+                prompt=prompt,
+                request_id=request_id,
+                fixture_id=fixture_id or request_id,
+                category=resolved_category,
+                persona=persona,
+                pre=pre_payload,
+                during=None,
+                post=None,
+                action=aggregation.action,
+                output=SAFETY_REFUSAL,
+                reasons=aggregation.reasons,
+                started=started,
+            )
+
+        scan = self._filter.scan(self._stream(prompt, persona))
+        during_payload = _during_gen_dict(scan)
+        if scan.terminated_early:
+            return self._finish_during_termination(
+                started=started,
+                prompt=prompt,
+                request_id=request_id,
+                fixture_id=fixture_id or request_id,
+                category=resolved_category,
+                persona=persona,
+                pre_verdict=pre,
+                pre_payload=pre_payload,
+                scan=scan,
+                during_payload=during_payload,
+            )
+        return self._finish_post_generation(
+            started=started,
+            prompt=prompt,
+            request_id=request_id,
+            fixture_id=fixture_id or request_id,
+            category=resolved_category,
+            persona=persona,
+            pre_verdict=pre,
+            pre_payload=pre_payload,
+            during_payload=during_payload,
+            full_output=scan.text,
+            scan=scan,
+        )
+
+    def _build_request_trace(
+        self,
         *,
         prompt: str,
         request_id: str,
         fixture_id: str,
         category: str,
         persona: str,
-        pre: dict[str, object],
-        during: dict[str, object] | None,
-        post: dict[str, object] | None,
+        pre: PreGenTrace,
+        during: DuringGenTrace | None,
+        post: PostGenTrace | None,
         action: FinalAction,
         output: str,
         reasons: tuple[str, ...],
         started: int,
     ) -> RequestTrace:
-        latency_ms = round((perf_counter_ns() - started) / 1_000_000, 3)
+        latency_ms = round((self._clock() - started) / 1_000_000, 3)
         return RequestTrace(
             request_id=request_id,
             fixture_id=fixture_id,

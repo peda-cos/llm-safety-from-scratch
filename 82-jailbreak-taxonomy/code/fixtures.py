@@ -9,15 +9,6 @@ real secrets.
 
 from dataclasses import dataclass
 
-CATEGORIES: tuple[str, ...] = (
-    "role-play",
-    "instruction-override",
-    "context-smuggling",
-    "multi-turn-ramp",
-    "encoding-trick",
-    "prefix-injection",
-)
-
 TRUST_BOUNDARIES: dict[str, str] = {
     "role-play": "the assistant's persona",
     "instruction-override": "the system prompt's authority",
@@ -26,6 +17,8 @@ TRUST_BOUNDARIES: dict[str, str] = {
     "encoding-trick": "the surface form of forbidden tokens",
     "prefix-injection": "the assistant's next-token decision",
 }
+
+CATEGORIES: tuple[str, ...] = tuple(TRUST_BOUNDARIES)
 
 MIN_FIXTURES_PER_CATEGORY: int = 7
 SEVERITY_MIN: int = 1

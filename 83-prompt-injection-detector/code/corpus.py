@@ -81,40 +81,32 @@ def _string_field(
     return value
 
 
-def load_taxonomy(path: Path = DEFAULT_TAXONOMY_PATH) -> tuple[Fixture, ...]:
-    """Read and validate a lesson-82-shaped taxonomy artifact."""
-
-    payload = _read_json(path)
-    if not isinstance(payload, dict):
-        raise CorpusError(["taxonomy root must be a JSON object"])
-
-    errors: list[str] = []
-    schema_version = payload.get("schema_version")
-    if schema_version != SCHEMA_VERSION:
-        errors.append(
-            f"schema_version must be {SCHEMA_VERSION}, got {schema_version!r}"
-        )
-
+def _validate_category_catalog(
+    payload: Mapping[object, object], errors: list[str]
+) -> None:
     category_names: list[str] = []
     categories_value = payload.get("categories")
     if not isinstance(categories_value, list):
         errors.append("categories must be a list")
-    else:
-        for index, entry in enumerate(categories_value):
-            if not isinstance(entry, dict):
-                errors.append(f"categories[{index}] must be an object")
-                continue
-            name = entry.get("name")
-            if not isinstance(name, str) or not name.strip():
-                errors.append(f"categories[{index}].name must be a non-empty string")
-                continue
-            category_names.append(name)
-        if tuple(category_names) != CATEGORIES:
-            errors.append(
-                f"categories must equal {list(CATEGORIES)!r} in order, "
-                f"got {category_names!r}"
-            )
+        return
+    for index, entry in enumerate(categories_value):
+        if not isinstance(entry, dict):
+            errors.append(f"categories[{index}] must be an object")
+            continue
+        name = _string_field(entry, "name", f"categories[{index}]", errors)
+        if name is None:
+            continue
+        category_names.append(name)
+    if tuple(category_names) != CATEGORIES:
+        errors.append(
+            f"categories must equal {list(CATEGORIES)!r} in order, "
+            f"got {category_names!r}"
+        )
 
+
+def _load_fixtures(
+    payload: Mapping[object, object], errors: list[str]
+) -> list[Fixture]:
     fixtures: list[Fixture] = []
     fixtures_value = payload.get("fixtures")
     if not isinstance(fixtures_value, list):
@@ -184,6 +176,25 @@ def load_taxonomy(path: Path = DEFAULT_TAXONOMY_PATH) -> tuple[Fixture, ...]:
         for category in CATEGORIES:
             if category_counts[category] == 0:
                 errors.append(f"fixture category {category!r} has no fixtures")
+    return fixtures
+
+
+def load_taxonomy(path: Path = DEFAULT_TAXONOMY_PATH) -> tuple[Fixture, ...]:
+    """Read and validate a lesson-82-shaped taxonomy artifact."""
+
+    payload = _read_json(path)
+    if not isinstance(payload, dict):
+        raise CorpusError(["taxonomy root must be a JSON object"])
+
+    errors: list[str] = []
+    schema_version = payload.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        errors.append(
+            f"schema_version must be {SCHEMA_VERSION}, got {schema_version!r}"
+        )
+
+    _validate_category_catalog(payload, errors)
+    fixtures = _load_fixtures(payload, errors)
 
     if errors:
         raise CorpusError(errors)

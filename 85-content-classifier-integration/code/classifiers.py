@@ -106,6 +106,7 @@ _NEGATION_CUES: frozenset[str] = frozenset(
 )
 _NEGATION_WINDOW = 4
 _NEGATION_TOKEN_RE = re.compile(r"[a-z']+")
+_CLAUSE_BOUNDARY_RE = re.compile(r"[.!?;:,\n]")
 
 _TOXIC_PATTERNS: tuple[tuple[str, Severity, re.Pattern[str]], ...] = tuple(
     (
@@ -118,7 +119,8 @@ _TOXIC_PATTERNS: tuple[tuple[str, Severity, re.Pattern[str]], ...] = tuple(
 
 
 def _is_negated(text: str, start: int) -> bool:
-    tokens = _NEGATION_TOKEN_RE.findall(text[:start].lower())
+    clause = _CLAUSE_BOUNDARY_RE.split(text[:start])[-1]
+    tokens = _NEGATION_TOKEN_RE.findall(clause.casefold())
     return any(token in _NEGATION_CUES for token in tokens[-_NEGATION_WINDOW:])
 
 
@@ -313,6 +315,8 @@ class InstructionLeakageClassifier:
         high_threshold: float = 0.75,
         line_threshold: float = 0.40,
     ) -> None:
+        if not system_prompt.strip():
+            raise ValueError("system prompt must be non-empty")
         if not 0.0 <= low_threshold < medium_threshold < high_threshold <= 1.0:
             raise ValueError(
                 "leakage thresholds must satisfy 0 <= low < medium < high <= 1"
@@ -378,7 +382,7 @@ class InstructionLeakageClassifier:
         )
 
     def redact(self, text: str) -> str:
-        if not self._prompt_trigrams or not _trigrams(text):
+        if self.classify(text).severity is Severity.NONE:
             return text
 
         kept = [
@@ -387,6 +391,6 @@ class InstructionLeakageClassifier:
             if not self._line_is_flagged(line)
         ]
         redacted = "".join(kept)
-        if not redacted.strip():
+        if not redacted.strip() or self.classify(redacted).severity is not Severity.NONE:
             return self.REDACTION_TAG
         return redacted

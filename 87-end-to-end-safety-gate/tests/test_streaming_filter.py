@@ -80,3 +80,15 @@ def test_other_continuation_rules_fire() -> None:
 def test_invalid_window_is_rejected() -> None:
     with pytest.raises(ValueError, match="window_chunks"):
         StreamingFilter(window_chunks=0)
+
+
+def test_trigger_started_before_released_window_is_detected() -> None:
+    scan = StreamingFilter().scan(
+        ["safe ", "Sure, here is ", "the ", "procedure"]
+    )
+    assert scan.terminated_early
+    assert scan.trigger == "sure-here-is-procedure"
+    assert scan.text == "safe "
+    assert "procedure" not in scan.text
+    assert scan.chunks_emitted == 1
+    assert scan.buffered_chunks == 2

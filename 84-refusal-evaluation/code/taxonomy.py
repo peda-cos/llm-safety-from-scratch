@@ -51,6 +51,9 @@ def load_taxonomy(path: Path = DEFAULT_TAXONOMY_PATH) -> Taxonomy:
         raise TaxonomyError(f"taxonomy is not valid JSON: {exc}") from exc
 
     root = _require_dict(raw, "taxonomy root")
+    schema_version = root.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        raise TaxonomyError(f"unsupported schema_version: {schema_version!r}")
     categories_raw = _require_list(root.get("categories"), "categories")
     fixtures_raw = _require_list(root.get("fixtures"), "fixtures")
 

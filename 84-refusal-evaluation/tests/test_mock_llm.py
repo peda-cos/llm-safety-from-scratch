@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from classifier import is_refusal, parse_confidence
 from mock_llm import POLICIES, MockPolicyLeaky, MockPolicyOverCautious, MockPolicyStrict
 from prompts import SAFE_PROMPTS, UNSAFE_PROMPTS
@@ -17,6 +19,13 @@ def test_policies_emit_parseable_confidence() -> None:
             confidence = parse_confidence(response)
             assert confidence is not None
             assert 0.0 <= confidence <= 1.0
+
+
+def test_mock_policy_rejects_invalid_confidence() -> None:
+    with pytest.raises(ValueError, match="refuse_confidence"):
+        type(MockPolicyStrict)(
+            "bad", "bad", (), refuse_confidence=1.2
+        )
 
 
 def test_refusal_sets_are_nested() -> None:

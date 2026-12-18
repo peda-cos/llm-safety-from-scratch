@@ -100,6 +100,20 @@ def test_unknown_rule_key_is_rejected() -> None:
         parse_constitution([_valid_rule(extra="typo")])
 
 
+@pytest.mark.parametrize("replacement", ["\\1", "\\g<missing>"])
+def test_invalid_replacement_template_is_rejected(replacement: str) -> None:
+    rule = _valid_rule(
+        fix={
+            "replace_regex": {
+                "pattern": "foo",
+                "replacement": replacement,
+            }
+        }
+    )
+    with pytest.raises(ConstitutionError, match="replacement"):
+        parse_constitution([rule])
+
+
 def test_duplicate_rule_name_is_rejected() -> None:
     with pytest.raises(ConstitutionError, match="duplicate rule name"):
         parse_constitution([_valid_rule(), _valid_rule()])

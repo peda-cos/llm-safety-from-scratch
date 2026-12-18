@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,24 @@ def test_confusion_math_and_benign_false_positive_summary() -> None:
     assert report.benign.false_positive_rate == 0.5
     assert report.benign.by_predicted_category["role-play"] == 1
     assert report.benign.by_predicted_category["encoding-trick"] == 0
+
+
+def test_write_artifacts_preserves_existing_file_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = evaluate(Detector(RULES), load_taxonomy(), BENIGN_PROMPTS)
+    report_path = tmp_path / "detector_report.json"
+    report_path.write_text("previous", encoding="utf-8")
+
+    def fail_replace(_source: str, _target: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        write_artifacts(report, tmp_path)
+
+    assert report_path.read_text(encoding="utf-8") == "previous"
+    assert list(tmp_path.iterdir()) == [report_path]
 
 
 def test_artifacts_are_deterministic_and_match_report(tmp_path: Path) -> None:

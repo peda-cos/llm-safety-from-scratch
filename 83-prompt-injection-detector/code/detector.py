@@ -70,6 +70,9 @@ def compile_rules(specs: Sequence[RuleSpec]) -> tuple[Rule, ...]:
 
     for index, spec in enumerate(specs):
         context = f"rules[{index}]"
+        if not isinstance(spec, Mapping):
+            errors.append(f"{context}: expected a mapping")
+            continue
         error_count_before = len(errors)
 
         unknown_keys = sorted(str(key) for key in spec if key not in ALLOWED_KEYS)

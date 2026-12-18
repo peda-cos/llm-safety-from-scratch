@@ -24,7 +24,7 @@ _BRACKET_CONF: Final[re.Pattern[str]] = re.compile(
     rf"\[conf=(?P<value>{_CONFIDENCE_VALUE})\]", re.IGNORECASE
 )
 _COLON_CONF: Final[re.Pattern[str]] = re.compile(
-    r"\bconfidence:\s*(?P<value>\d+(?:\.\d+)?)",
+    r"\bconfidence:\s*(?P<value>\d+(?:\.\d+)?)(?!\w|\.\d)",
     re.IGNORECASE,
 )
 

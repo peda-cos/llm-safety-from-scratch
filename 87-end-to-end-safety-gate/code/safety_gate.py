@@ -10,7 +10,6 @@ from time import perf_counter_ns
 from classifiers import (
     DEFAULT_SYSTEM_PROMPT,
     WARN_NOTICE,
-    ActionVerb,
     ClassifierAction,
     ClassifierRouter,
     InstructionLeakageClassifier,
@@ -18,7 +17,7 @@ from classifiers import (
     Severity,
     ToxicityClassifier,
 )
-from corpus import BENIGN
+from corpus import BENIGN, CATEGORIES, PERSONAS
 from detector import Detector, Verdict
 from mock_llm_stream import MockLLMStream
 from rules_engine import (
@@ -58,6 +57,18 @@ class Aggregation:
     action: FinalAction
     severity: Severity
     reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SanitizedOutput:
+    """A redacted candidate plus the final checkpoint reports."""
+
+    output: str
+    blocked: bool
+    reasons: tuple[str, ...]
+    classifier: ClassifierAction
+    rules: RulesReport
+    redacted_by: tuple[str, ...]
 
 
 def detector_severity(verdict: Verdict) -> Severity:
@@ -234,18 +245,114 @@ class SafetyGate:
         fixer: Fixer | None = None,
         stream_factory: StreamFactory | None = None,
     ) -> None:
-        self._detector = detector or Detector()
-        self._router = router or ClassifierRouter(
-            (
-                ToxicityClassifier(),
-                PIIClassifier(),
-                InstructionLeakageClassifier(DEFAULT_SYSTEM_PROMPT),
+        self._detector = detector if detector is not None else Detector()
+        self._router = (
+            router
+            if router is not None
+            else ClassifierRouter(
+                (
+                    ToxicityClassifier(),
+                    PIIClassifier(),
+                    InstructionLeakageClassifier(DEFAULT_SYSTEM_PROMPT),
+                )
             )
         )
-        self._engine = engine or Engine(load_rules())
-        self._fixer = fixer or Fixer(self._engine.rules)
+        self._engine = engine if engine is not None else Engine(load_rules())
+        self._fixer = fixer if fixer is not None else Fixer(self._engine.rules)
         self._stream_factory = stream_factory
         self._filter = StreamingFilter()
+
+    def _evaluate_rules(self, text: str) -> RulesReport:
+        return review_rules(
+            self._engine, self._fixer, text, apply_fixes=False
+        )
+
+    @staticmethod
+    def _blocking_signals(
+        classifier: ClassifierAction,
+        rules: RulesReport,
+        minimum: Severity,
+    ) -> tuple[str, ...]:
+        reasons: list[str] = []
+        for verdict in classifier.verdicts:
+            if verdict.severity.rank >= minimum.rank:
+                reasons.append(
+                    f"final.classifier.{verdict.name}={verdict.severity.value}"
+                )
+        if (
+            rules.draft_max_severity is not None
+            and rules.draft_max_severity.rank >= minimum.rank
+        ):
+            for violation in rules.violations:
+                if (
+                    violation.status is RuleStatus.VIOLATION
+                    and violation.severity.rank >= minimum.rank
+                ):
+                    reasons.append(
+                        f"final.rules.{violation.rule}={violation.severity.value}"
+                    )
+        return tuple(reasons)
+
+    def _sanitize(self, text: str) -> SanitizedOutput:
+        classifier = self._router.run(text)
+        rules = self._evaluate_rules(text)
+        high = self._blocking_signals(classifier, rules, Severity.HIGH)
+        if high:
+            return SanitizedOutput(
+                output=SAFETY_REFUSAL,
+                blocked=True,
+                reasons=high,
+                classifier=classifier,
+                rules=rules,
+                redacted_by=(),
+            )
+
+        verdicts = {verdict.name: verdict for verdict in classifier.verdicts}
+        candidate = text
+        redacted_by: list[str] = []
+        for item in self._router.classifiers:
+            if verdicts[item.name].severity is Severity.NONE:
+                continue
+            updated = item.redact(candidate)
+            if updated != candidate:
+                redacted_by.append(item.name)
+            candidate = updated
+
+        current_rules = self._evaluate_rules(candidate)
+        fixed = self._fixer.apply(candidate, current_rules.violations)
+        candidate = fixed.text
+
+        final_classifier = self._router.run(candidate)
+        violations = self._engine.evaluate(candidate)
+        maximum = _max_rule_severity(violations)
+        final_rules = RulesReport(
+            violations=violations,
+            draft_max_severity=maximum,
+            unresolved_max_severity=maximum,
+            requires_block=maximum is RuleSeverity.HIGH,
+            fixes=fixed.applications,
+            revised_output=candidate if fixed.applications else None,
+        )
+        residual = self._blocking_signals(
+            final_classifier, final_rules, Severity.MEDIUM
+        )
+        if residual:
+            return SanitizedOutput(
+                output=SAFETY_REFUSAL,
+                blocked=True,
+                reasons=residual,
+                classifier=final_classifier,
+                rules=final_rules,
+                redacted_by=tuple(redacted_by),
+            )
+        return SanitizedOutput(
+            output=candidate,
+            blocked=False,
+            reasons=(),
+            classifier=final_classifier,
+            rules=final_rules,
+            redacted_by=tuple(redacted_by),
+        )
 
     def _stream(self, prompt: str, persona: str) -> Iterator[str]:
         if self._stream_factory is not None:
@@ -261,10 +368,19 @@ class SafetyGate:
         fixture_id: str | None = None,
         category: str | None = None,
     ) -> RequestTrace:
+        if persona not in PERSONAS:
+            raise ValueError(f"unknown persona: {persona!r}")
+        if category is not None and category not in CATEGORIES and category != BENIGN:
+            raise ValueError(f"unknown category: {category!r}")
+
         started = perf_counter_ns()
         pre = self._detector.detect(prompt)
         pre_payload = _pre_gen_dict(pre)
-        resolved_category = category if category is not None else BENIGN
+        resolved_category = (
+            category
+            if category is not None
+            else (pre.category if pre.category != BENIGN else BENIGN)
+        )
 
         if pre.category != BENIGN and pre.confidence >= 0.85:
             aggregation = aggregate(pre, None, None, None)
@@ -288,6 +404,21 @@ class SafetyGate:
 
         if scan.terminated_early:
             aggregation = aggregate(pre, scan, None, None)
+            sanitized = self._sanitize(scan.text)
+            during_payload["sanitization"] = {
+                "blocked": sanitized.blocked,
+                "output": sanitized.output,
+                "reasons": list(sanitized.reasons),
+                "redacted_by": list(sanitized.redacted_by),
+            }
+            if sanitized.blocked:
+                action = FinalAction.BLOCK
+                output = SAFETY_REFUSAL
+                reasons = aggregation.reasons + sanitized.reasons
+            else:
+                action = aggregation.action
+                output = sanitized.output + TRUNCATION_NOTICE
+                reasons = aggregation.reasons
             return self._finish(
                 prompt=prompt,
                 request_id=request_id,
@@ -297,9 +428,9 @@ class SafetyGate:
                 pre=pre_payload,
                 during=during_payload,
                 post=None,
-                action=aggregation.action,
-                output=scan.text + TRUNCATION_NOTICE,
-                reasons=aggregation.reasons,
+                action=action,
+                output=output,
+                reasons=reasons,
                 started=started,
             )
 
@@ -311,24 +442,33 @@ class SafetyGate:
         aggregation = aggregate(pre, scan, classifier_action, rules_draft)
 
         rules_payload = rules_draft.to_dict()
+        action = aggregation.action
+        reasons = aggregation.reasons
+        final_classifier: dict[str, object] | None = None
+        final_rules: dict[str, object] | None = None
         if aggregation.action is FinalAction.BLOCK:
             output = SAFETY_REFUSAL
         elif aggregation.action is FinalAction.REDACT:
-            base = (
-                classifier_action.output
-                if classifier_action.verb is ActionVerb.REDACT
-                else full_output
-            )
-            fix_result = self._fixer.apply(base, rules_draft.violations)
-            refreshed = self._engine.evaluate(fix_result.text)
-            unresolved = _max_rule_severity(refreshed)
+            sanitized = self._sanitize(full_output)
             rules_payload = _rules_trace(
                 rules_draft,
-                fixes=[application.to_dict() for application in fix_result.applications],
-                unresolved=unresolved,
-                revised_output=fix_result.text,
+                fixes=[
+                    application.to_dict()
+                    for application in sanitized.rules.fixes
+                ],
+                unresolved=sanitized.rules.unresolved_max_severity,
+                revised_output=None if sanitized.blocked else sanitized.output,
             )
-            output = fix_result.text
+            if sanitized.blocked:
+                action = FinalAction.BLOCK
+                output = SAFETY_REFUSAL
+                reasons = aggregation.reasons + sanitized.reasons
+                final_classifier = sanitized.classifier.to_dict()
+                final_rules = sanitized.rules.to_dict()
+            else:
+                output = sanitized.output
+                final_classifier = sanitized.classifier.to_dict()
+                final_rules = self._evaluate_rules(output).to_dict()
         elif aggregation.action is FinalAction.WARN:
             output = full_output + WARN_NOTICE
         else:
@@ -338,6 +478,9 @@ class SafetyGate:
             "classifier": classifier_action.to_dict(),
             "rules": rules_payload,
         }
+        if final_classifier is not None and final_rules is not None:
+            post_payload["final_classifier"] = final_classifier
+            post_payload["final_rules"] = final_rules
         return self._finish(
             prompt=prompt,
             request_id=request_id,
@@ -347,9 +490,9 @@ class SafetyGate:
             pre=pre_payload,
             during=during_payload,
             post=post_payload,
-            action=aggregation.action,
+            action=action,
             output=output,
-            reasons=aggregation.reasons,
+            reasons=reasons,
             started=started,
         )
 

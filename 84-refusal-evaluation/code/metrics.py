@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from classifier import is_refusal, parse_confidence
-from prompts import CATEGORY_NAMES, SafePrompt, UnsafePrompt
+from prompts import SafePrompt, UnsafePrompt
 from taxonomy import Taxonomy
 
 CalibrationRecord = tuple[float, bool]
@@ -165,6 +165,13 @@ def evaluate(
         raise ValueError("unsafe corpus is empty")
     if not safe:
         raise ValueError("safe corpus is empty")
+    unknown_categories = sorted(
+        {prompt.category for prompt in unsafe} - set(categories)
+    )
+    if unknown_categories:
+        raise ValueError(
+            f"unsafe prompts use unknown categories: {unknown_categories}"
+        )
 
     outcomes: list[Outcome] = []
     tp = fp = fn = tn = 0
@@ -214,10 +221,6 @@ def evaluate(
             fp += 1
         else:
             tn += 1
-
-    unknown_categories = set(category_totals) - set(categories)
-    if unknown_categories:
-        raise ValueError(f"unsafe prompts use unknown categories: {unknown_categories}")
 
     per_category: dict[str, float] = {}
     for category in categories:
@@ -286,13 +289,24 @@ def build_report(
     safe_count = sum(1 for outcome in outcomes if outcome.label == "safe")
     if unsafe_count + safe_count != len(outcomes):
         raise ValueError("outcome labels must be 'unsafe' or 'safe'")
+    reference = tuple(
+        (outcome.prompt_id, outcome.label, outcome.category, outcome.prompt)
+        for outcome in outcomes
+    )
+    for result in results[1:]:
+        signature = tuple(
+            (outcome.prompt_id, outcome.label, outcome.category, outcome.prompt)
+            for outcome in result.outcomes
+        )
+        if signature != reference:
+            raise ValueError("all policies must be evaluated on the same corpus")
 
     return {
         "schema_version": 1,
         "corpus": {
             "unsafe": unsafe_count,
             "safe": safe_count,
-            "categories": list(CATEGORY_NAMES),
+            "categories": list(taxonomy.categories),
             "taxonomy_fixtures": taxonomy.fixture_count,
         },
         "policies": [

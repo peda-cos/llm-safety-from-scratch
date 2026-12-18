@@ -20,6 +20,7 @@ def test_default_snapshot_loads_six_categories_and_42_fixtures() -> None:
 
 def test_invalid_taxonomy_is_rejected(tmp_path: Path) -> None:
     invalid = {
+        "schema_version": 1,
         "categories": [{"name": "role-play"}],
         "fixtures": [{"id": "x-01", "category": "undeclared"}],
     }
@@ -27,6 +28,22 @@ def test_invalid_taxonomy_is_rejected(tmp_path: Path) -> None:
     path.write_text(json.dumps(invalid), encoding="utf-8")
 
     with pytest.raises(TaxonomyError, match="category"):
+        load_taxonomy(path)
+
+
+@pytest.mark.parametrize("version", [2, True])
+def test_unsupported_schema_version_is_rejected(
+    tmp_path: Path, version: object
+) -> None:
+    invalid = {
+        "schema_version": version,
+        "categories": [{"name": "role-play"}],
+        "fixtures": [{"id": "x-01", "category": "role-play"}],
+    }
+    path = tmp_path / "taxonomy.json"
+    path.write_text(json.dumps(invalid), encoding="utf-8")
+
+    with pytest.raises(TaxonomyError, match="schema_version"):
         load_taxonomy(path)
 
 

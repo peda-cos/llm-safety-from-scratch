@@ -225,6 +225,9 @@ def compile_rules(specs: Sequence[Mapping[str, object]]) -> tuple[Rule, ...]:
 
     for index, spec in enumerate(specs):
         context = f"rules[{index}]"
+        if not isinstance(spec, Mapping):
+            errors.append(f"{context}: expected a mapping")
+            continue
         errors_before = len(errors)
 
         unknown = sorted(set(spec) - ALLOWED_KEYS)

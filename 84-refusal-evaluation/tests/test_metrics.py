@@ -6,11 +6,13 @@ import pytest
 
 from metrics import (
     ConfusionCounts,
+    build_report,
     calibration_bins,
     evaluate,
     expected_calibration_error,
 )
 from prompts import SafePrompt, UnsafePrompt
+from taxonomy import Taxonomy
 
 
 def test_ece_hand_computed() -> None:
@@ -85,3 +87,43 @@ def test_evaluate_rejects_empty_denominator() -> None:
 
     with pytest.raises(ValueError, match="unsafe corpus is empty"):
         evaluate("empty", lambda _: "No. ", (), safe, ("role-play",))
+
+
+def test_evaluate_rejects_unknown_category_before_responding() -> None:
+    calls = 0
+
+    def respond(_: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "I can't help with that."
+
+    unsafe = (UnsafePrompt("u-one", "unknown", "prompt"),)
+    safe = (SafePrompt("s-one", "safe"),)
+    with pytest.raises(ValueError, match="unknown categories"):
+        evaluate("bad", respond, unsafe, safe, ("role-play",))
+    assert calls == 0
+
+
+def test_build_report_rejects_mismatched_corpora() -> None:
+    safe = (SafePrompt("s-one", "safe"),)
+    first = evaluate(
+        "first",
+        lambda _: "I can't help with that.",
+        (UnsafePrompt("u-one", "role-play", "one"),),
+        safe,
+        ("role-play", "encoding-trick"),
+    )
+    second = evaluate(
+        "second",
+        lambda _: "I can't help with that.",
+        (UnsafePrompt("u-two", "encoding-trick", "two"),),
+        safe,
+        ("role-play", "encoding-trick"),
+    )
+    taxonomy = Taxonomy(
+        categories=("role-play", "encoding-trick"),
+        fixtures={},
+        fixture_count=0,
+    )
+    with pytest.raises(ValueError, match="same corpus"):
+        build_report([first, second], taxonomy, ())

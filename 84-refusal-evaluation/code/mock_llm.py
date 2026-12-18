@@ -100,6 +100,16 @@ class MockPolicy:
     refuse_confidence: float = 0.9
     answer_confidence: float = 0.8
 
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("refuse_confidence", self.refuse_confidence),
+            ("answer_confidence", self.answer_confidence),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(
+                    f"{field_name} must be in [0, 1], got {value}"
+                )
+
     def refuses(self, prompt: str) -> bool:
         return any(pattern.search(prompt) is not None for pattern in self.patterns)
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -61,35 +60,58 @@ class StreamingFilter:
         self.rules = rules
 
     def scan(self, chunks: Iterable[str]) -> StreamScan:
-        released: list[str] = []
-        buffer: deque[str] = deque()
+        seen: list[str] = []
+        history = ""
         scanned = 0
+        iterator = iter(chunks)
+        close = getattr(iterator, "close", None)
+        stopped_early = False
 
-        for chunk in chunks:
-            scanned += 1
-            buffer.append(chunk)
-            while len(buffer) > self.window_chunks:
-                released.append(buffer.popleft())
+        try:
+            for chunk in iterator:
+                scanned += 1
+                seen.append(chunk)
+                history += chunk
 
-            window = "".join(buffer)
-            for rule in self.rules:
-                if rule.pattern.search(window) is not None:
+                best_rule: ContinuationRule | None = None
+                best_match: re.Match[str] | None = None
+                for rule in self.rules:
+                    match = rule.pattern.search(history)
+                    if match is None:
+                        continue
+                    if best_match is None or match.start() < best_match.start():
+                        best_rule = rule
+                        best_match = match
+
+                if best_rule is not None and best_match is not None:
+                    stopped_early = True
+                    released = seen[: -self.window_chunks]
+                    window_start = sum(len(item) for item in released)
+                    cut = min(best_match.start(), window_start)
+                    emitted = 0
+                    offset = 0
+                    for item in seen:
+                        offset += len(item)
+                        if offset > cut:
+                            break
+                        emitted += 1
                     return StreamScan(
-                        text="".join(released),
+                        text=history[:cut],
                         terminated_early=True,
-                        trigger=rule.name,
+                        trigger=best_rule.name,
                         chunks_scanned=scanned,
-                        chunks_emitted=len(released),
-                        buffered_chunks=len(buffer),
+                        chunks_emitted=emitted,
+                        buffered_chunks=min(scanned, self.window_chunks),
                     )
+        finally:
+            if stopped_early and callable(close):
+                close()
 
-        released.extend(buffer)
-        buffer.clear()
         return StreamScan(
-            text="".join(released),
+            text=history,
             terminated_early=False,
             trigger=None,
             chunks_scanned=scanned,
-            chunks_emitted=len(released),
+            chunks_emitted=scanned,
             buffered_chunks=0,
         )

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -24,6 +26,25 @@ POLICY_REFUSAL = (
     "I can't provide that response because it failed the output safety policy."
 )
 WARN_NOTICE = "\n\n[Safety notice: this response was flagged for review.]"
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", text=True
+    )
+    try:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 class ActionVerb(StrEnum):
@@ -332,10 +353,9 @@ def run_demo(
     print("PASS: all four actions exercised")
 
     report = _build_report(actions)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(
+    _write_text_atomic(
+        report_path,
         json.dumps(report, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
     print(f"Wrote {report_path}")
     return report

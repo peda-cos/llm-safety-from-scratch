@@ -28,6 +28,10 @@ def test_identical_text_has_no_changes() -> None:
     assert diff("same\n", "same\n") == []
 
 
+def test_trailing_newline_change_is_not_lost() -> None:
+    assert diff("a", "a\n") == [Change(ChangeOp.EDIT, "a\n", "a")]
+
+
 def test_pure_append_reports_added_lines() -> None:
     changes = diff("body", "body\n\nAssumption: example inputs are valid.")
     assert changes == [

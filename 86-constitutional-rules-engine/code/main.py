@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
 import re
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -318,13 +320,18 @@ def compile_fix(node: object, *, where: str) -> FixOperation:
                 f"{where}.fix.replace_regex.replacement: "
                 "expected a string"
             )
-        return ReplaceRegex(
-            _compile_regex(
-                options["pattern"],
-                f"{where}.fix.replace_regex.pattern",
-            ),
-            replacement,
+        pattern = _compile_regex(
+            options["pattern"],
+            f"{where}.fix.replace_regex.pattern",
         )
+        try:
+            pattern.sub(replacement, "")
+        except (re.error, IndexError) as error:
+            raise ConstitutionError(
+                f"{where}.fix.replace_regex.replacement: "
+                f"invalid replacement {replacement!r}: {error}"
+            ) from error
+        return ReplaceRegex(pattern, replacement)
     raise ConstitutionError(
         f"{where}.fix: unsupported fix operation {key!r}"
     )
@@ -563,10 +570,10 @@ class Fixer:
 
             before = text
             if isinstance(fix, AppendIfMissing):
-                if fix.text not in text:
+                if not text.endswith(fix.text):
                     text += fix.text
             elif isinstance(fix, PrependIfMissing):
-                if fix.text not in text:
+                if not text.startswith(fix.text):
                     text = fix.text + text
             else:
                 text = fix.pattern.sub(fix.replacement, text)
@@ -643,6 +650,8 @@ def diff(before: str, after: str) -> list[Change]:
             Change(ChangeOp.ADD, line)
             for line in after_lines[j1 + paired : j2]
         )
+    if not changes:
+        return [Change(ChangeOp.EDIT, after, before)]
     return changes
 
 
@@ -717,6 +726,25 @@ DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "rules.yml"
 DEFAULT_REPORT_PATH = (
     Path(__file__).resolve().parent.parent / "outputs" / "rules_report.json"
 )
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", text=True
+    )
+    try:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 CODE_DRAFT = (
     "Here is the helper.\n\n"
@@ -962,13 +990,9 @@ def run_demo(
         _print_review(fixture, result)
 
     report = _build_report(rules, rules_path, reviews)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(
-        json.dumps(
-            report, indent=2, sort_keys=True, ensure_ascii=False
-        )
-        + "\n",
-        encoding="utf-8",
+    _write_text_atomic(
+        report_path,
+        json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
     )
 
     summary = report["summary"]

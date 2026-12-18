@@ -80,6 +80,13 @@ def test_rule_validation_rejects_empty_table() -> None:
         _detector([])
 
 
+def test_rule_validation_rejects_non_mapping_entry() -> None:
+    from typing import Any, cast
+
+    with pytest.raises(RuleValidationError, match="mapping"):
+        Detector(cast(Any, [None]))
+
+
 def test_rule_validation_rejects_duplicate_names() -> None:
     rules = [
         {"name": "same", "category": "role-play", "score": 0.5, "substring": "x"},

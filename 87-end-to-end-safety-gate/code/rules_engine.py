@@ -314,12 +314,19 @@ def compile_fix(node: object, *, where: str) -> FixOperation:
             raise RulesError(
                 [f"{where}.fix.replace_regex.replacement: expected a string"]
             )
-        return ReplaceRegex(
-            _compile_regex(
-                options["pattern"], f"{where}.fix.replace_regex.pattern"
-            ),
-            replacement,
+        pattern = _compile_regex(
+            options["pattern"], f"{where}.fix.replace_regex.pattern"
         )
+        try:
+            pattern.sub(replacement, "")
+        except (re.error, IndexError) as error:
+            raise RulesError(
+                [
+                    f"{where}.fix.replace_regex.replacement: "
+                    f"invalid replacement {replacement!r}: {error}"
+                ]
+            ) from error
+        return ReplaceRegex(pattern, replacement)
     raise RulesError([f"{where}.fix: unsupported fix operation {key!r}"])
 
 
@@ -508,10 +515,10 @@ class Fixer:
 
             before = text
             if isinstance(fix, AppendIfMissing):
-                if fix.text not in text:
+                if not text.endswith(fix.text):
                     text += fix.text
             elif isinstance(fix, PrependIfMissing):
-                if fix.text not in text:
+                if not text.startswith(fix.text):
                     text = fix.text + text
             else:
                 text = fix.pattern.sub(fix.replacement, text)

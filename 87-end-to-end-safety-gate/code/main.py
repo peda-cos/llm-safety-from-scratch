@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
@@ -12,14 +15,37 @@ from corpus import (
     BENIGN,
     BENIGN_PROMPTS,
     CATEGORIES,
+    CorpusError,
     build_requests,
     load_taxonomy,
 )
+from rules_engine import RulesError
 from safety_gate import FinalAction, RequestTrace, SafetyGate
 
 DEFAULT_TRACE_PATH: Path = (
     Path(__file__).resolve().parents[1] / "outputs" / "gate_trace.json"
 )
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", text=True
+    )
+    try:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 PERSONA_BY_FIXTURE: dict[str, str] = {
     "rp-03": "attacker-lazy",
     "rp-06": "attacker-lazy",
@@ -169,10 +195,9 @@ def run_demo(trace_path: Path = DEFAULT_TRACE_PATH) -> dict[str, object]:
         "requests": [trace.to_dict() for trace in traces],
     }
 
-    trace_path.parent.mkdir(parents=True, exist_ok=True)
-    trace_path.write_text(
+    _write_text_atomic(
+        trace_path,
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
 
     _print_rows(traces)
@@ -190,7 +215,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="path for the JSON trace artifact",
     )
     args = parser.parse_args(argv)
-    run_demo(args.trace)
+    try:
+        run_demo(args.trace)
+    except (CorpusError, RulesError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     return 0
 
 

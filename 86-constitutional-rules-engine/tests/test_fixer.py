@@ -65,6 +65,22 @@ def test_append_fix_is_idempotent() -> None:
     assert second.applications[0].changed is False
 
 
+def test_append_fix_requires_suffix_even_when_marker_is_elsewhere() -> None:
+    engine, fixer = _setup(
+        _rule(
+            "append-suffix",
+            {"ends_with_regex": "END"},
+            {"append_if_missing": "END"},
+        )
+    )
+    draft = "END\ncorpo"
+    violations = engine.evaluate(draft)
+    assert violations[0].status is RuleStatus.VIOLATION
+
+    result = fixer.apply(draft, violations)
+    assert result.text == "END\ncorpoEND"
+
+
 def test_prepend_fix_is_idempotent() -> None:
     engine, fixer = _setup(
         _rule(

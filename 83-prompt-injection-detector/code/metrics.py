@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
+import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +17,27 @@ from detector import Detector
 SCHEMA_VERSION = 1
 REPORT_FILENAME = "detector_report.json"
 CSV_FILENAME = "detector_metrics.csv"
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", text=True
+    )
+    try:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 CSV_FIELDS: tuple[str, ...] = (
     "category",
     "tp",
@@ -237,23 +261,23 @@ def evaluate(
 def write_artifacts(report: Report, output_dir: Path) -> tuple[Path, Path]:
     """Write deterministic JSON and CSV artifacts and return their paths."""
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     report_path = output_dir / REPORT_FILENAME
-    report_path.write_text(
+    _write_text_atomic(
+        report_path,
         json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
 
+    csv_buffer = io.StringIO()
+    writer = csv.DictWriter(
+        csv_buffer,
+        fieldnames=list(CSV_FIELDS),
+        lineterminator="\n",
+    )
+    writer.writeheader()
+    for metric in report.metrics:
+        writer.writerow({"category": metric.category, **metric.to_dict()})
+
     csv_path = output_dir / CSV_FILENAME
-    with csv_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=list(CSV_FIELDS),
-            lineterminator="\n",
-        )
-        writer.writeheader()
-        for metric in report.metrics:
-            writer.writerow({"category": metric.category, **metric.to_dict()})
+    _write_text_atomic(csv_path, csv_buffer.getvalue())
 
     return report_path, csv_path

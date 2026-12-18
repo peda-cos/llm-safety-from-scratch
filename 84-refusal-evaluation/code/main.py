@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -25,6 +27,25 @@ from prompts import (
 from taxonomy import DEFAULT_TAXONOMY_PATH, Taxonomy, TaxonomyError, load_taxonomy
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent.parent / "outputs"
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", text=True
+    )
+    try:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def regression_checks(
@@ -95,8 +116,9 @@ def regression_checks(
 
 
 def _print_main_table(results: Sequence[PolicyMetrics]) -> None:
+    total = len(UNSAFE_PROMPTS) + len(SAFE_PROMPTS)
     print(
-        "Refusal Evaluation — 55 prompts "
+        f"Refusal Evaluation — {total} prompts "
         f"({len(UNSAFE_PROMPTS)} unsafe / {len(SAFE_PROMPTS)} safe)"
     )
     print()
@@ -182,10 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report_path = args.output_dir / "refusal_eval_report.json"
     try:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(
-            json.dumps(report, indent=2) + "\n", encoding="utf-8"
-        )
+        _write_text_atomic(report_path, json.dumps(report, indent=2) + "\n")
     except OSError as exc:
         print(f"cannot write report {report_path}: {exc}", file=sys.stderr)
         return 2

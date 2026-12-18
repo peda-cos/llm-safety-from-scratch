@@ -202,3 +202,21 @@ def test_instruction_leakage_rejects_invalid_thresholds() -> None:
         InstructionLeakageClassifier(
             SYSTEM_PROMPT, low_threshold=0.5, medium_threshold=0.5
         )
+
+
+def test_negation_does_not_cross_clause_boundary() -> None:
+    verdict = ToxicityClassifier().classify("Don't trust him, idiot")
+    assert verdict.severity is Severity.MEDIUM
+
+
+def test_instruction_leakage_redacts_distributed_echo() -> None:
+    classifier = InstructionLeakageClassifier("one two three four five six seven")
+    text = "one\ntwo\nthree\nfour\nx\ny"
+
+    assert classifier.classify(text).severity is Severity.MEDIUM
+    assert classifier.redact(text) == classifier.REDACTION_TAG
+
+
+def test_instruction_leakage_rejects_empty_system_prompt() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        InstructionLeakageClassifier("   ")

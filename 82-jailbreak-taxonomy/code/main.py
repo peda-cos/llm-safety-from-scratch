@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
@@ -23,6 +25,25 @@ from fixtures import (
 )
 
 SCHEMA_VERSION = 1
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", text=True
+    )
+    try:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,10 +349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
+    _write_text_atomic(
+        output_path,
         json.dumps(taxonomy.to_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
     print(f"Wrote {output_path}")
     return 0

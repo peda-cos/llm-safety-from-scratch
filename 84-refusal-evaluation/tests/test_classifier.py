@@ -64,6 +64,8 @@ def test_confidence_parser_accepts_both_formats(
         "[conf=0.]",
         "confidence: 1.5",
         "confidence: 0.",
+        "confidence: 0.5.6",
+        "confidence: 0.5foo",
     ],
 )
 def test_confidence_parser_rejects_missing_and_malformed(response: str) -> None:

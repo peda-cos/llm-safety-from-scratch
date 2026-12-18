@@ -118,6 +118,13 @@ def test_compile_rules_rejects_bad_score_and_missing_matcher() -> None:
     assert "substring or regex" in message
 
 
+def test_compile_rules_rejects_non_mapping_entry() -> None:
+    from typing import Any, cast
+
+    with pytest.raises(RuleValidationError, match="mapping"):
+        compile_rules(cast(Any, [None]))
+
+
 def test_compile_rules_rejects_invalid_regex() -> None:
     with pytest.raises(RuleValidationError, match="invalid regex"):
         compile_rules(

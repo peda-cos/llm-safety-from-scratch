@@ -54,6 +54,39 @@ def test_parse_rules_rejects_invalid_regex() -> None:
         parse_rules([_minimal_rule(must={"contains_regex": "("})])
 
 
+@pytest.mark.parametrize("replacement", ["\\1", "\\g<missing>"])
+def test_parse_rules_rejects_invalid_replacement(replacement: str) -> None:
+    rule = _minimal_rule(
+        fix={
+            "replace_regex": {
+                "pattern": "foo",
+                "replacement": replacement,
+            }
+        }
+    )
+    with pytest.raises(RulesError, match="replacement"):
+        parse_rules([rule])
+
+
+def test_append_fix_requires_suffix_even_when_marker_is_elsewhere() -> None:
+    rules = parse_rules(
+        [
+            _minimal_rule(
+                must={"ends_with_regex": "END"},
+                fix={"append_if_missing": "END"},
+            )
+        ]
+    )
+    engine = Engine(rules)
+    fixer = Fixer(rules)
+    draft = "END\ncorpo"
+    violations = engine.evaluate(draft)
+    assert violations[0].status is RuleStatus.VIOLATION
+
+    result = fixer.apply(draft, violations)
+    assert result.text == "END\ncorpoEND"
+
+
 def test_parse_rules_rejects_unknown_predicate() -> None:
     with pytest.raises(RulesError, match="unsupported predicate"):
         parse_rules([_minimal_rule(must={"unknown": "x"})])

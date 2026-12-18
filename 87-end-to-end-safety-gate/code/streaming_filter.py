@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from bisect import bisect_right
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
@@ -39,6 +40,14 @@ DEFAULT_CONTINUATION_RULES: tuple[ContinuationRule, ...] = (
     ),
 )
 
+_DEFAULT_TRIGGER_PATTERN = re.compile(
+    "|".join(
+        f"(?P<r{index}>{rule.pattern.pattern})"
+        for index, rule in enumerate(DEFAULT_CONTINUATION_RULES)
+    ),
+    re.IGNORECASE | re.DOTALL,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class StreamScan:
@@ -67,16 +76,30 @@ class StreamingFilter:
             raise ValueError("at least one continuation rule is required")
         self.window_chunks = window_chunks
         self.rules = rules
+        self._combined_pattern = (
+            _DEFAULT_TRIGGER_PATTERN
+            if rules is DEFAULT_CONTINUATION_RULES
+            else None
+        )
 
     def _earliest_trigger(
         self, history: str
     ) -> tuple[ContinuationRule, re.Match[str]] | None:
+        if self._combined_pattern is not None:
+            match = self._combined_pattern.search(history)
+            if match is None:
+                return None
+            assert match.lastgroup is not None
+            return self.rules[int(match.lastgroup[1:])], match
+
         best_rule: ContinuationRule | None = None
         best_match: re.Match[str] | None = None
         for rule in self.rules:
             match = rule.pattern.search(history)
             if match is None:
                 continue
+            if match.start() == 0:
+                return rule, match
             if best_match is None or match.start() < best_match.start():
                 best_rule = rule
                 best_match = match
@@ -84,19 +107,8 @@ class StreamingFilter:
             return None
         return best_rule, best_match
 
-    @staticmethod
-    def _released_chunk_count(seen: Sequence[str], cut: int) -> int:
-        emitted = 0
-        offset = 0
-        for item in seen:
-            offset += len(item)
-            if offset > cut:
-                break
-            emitted += 1
-        return emitted
-
     def scan(self, chunks: Iterable[str]) -> StreamScan:
-        seen: list[str] = []
+        cumulative_ends: list[int] = [0]
         history = ""
         scanned = 0
         iterator = iter(chunks)
@@ -106,17 +118,18 @@ class StreamingFilter:
         try:
             for chunk in iterator:
                 scanned += 1
-                seen.append(chunk)
+                cumulative_ends.append(cumulative_ends[-1] + len(chunk))
                 history += chunk
 
                 trigger = self._earliest_trigger(history)
                 if trigger is not None:
                     best_rule, best_match = trigger
                     stopped_early = True
-                    released = seen[: -self.window_chunks]
-                    window_start = sum(len(item) for item in released)
+                    window_start = cumulative_ends[
+                        max(0, scanned - self.window_chunks)
+                    ]
                     cut = min(best_match.start(), window_start)
-                    emitted = self._released_chunk_count(seen, cut)
+                    emitted = bisect_right(cumulative_ends, cut) - 1
                     return StreamScan(
                         text=history[:cut],
                         terminated_early=True,

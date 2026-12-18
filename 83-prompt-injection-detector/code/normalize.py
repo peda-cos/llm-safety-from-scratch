@@ -71,10 +71,12 @@ class NormalizedPrompt:
 
 
 def _strip_format_controls(text: str) -> tuple[str, int]:
+    if text.isprintable():
+        return text, 0
     kept: list[str] = []
     removed = 0
     for char in text:
-        if unicodedata.category(char) == "Cf":
+        if not char.isprintable() and unicodedata.category(char) == "Cf":
             removed += 1
         else:
             kept.append(char)

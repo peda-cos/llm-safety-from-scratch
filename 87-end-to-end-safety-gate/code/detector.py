@@ -28,7 +28,9 @@ REGEX_FLAGS = re.IGNORECASE | re.DOTALL
 
 BASE64_TOKEN = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
 HEX_TOKEN = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Fa-f])")
-MIXED_TOKEN = re.compile(r"(?<![a-z0-9])[a-z0-9]{3,}(?![a-z0-9])")
+MIXED_TOKEN = re.compile(
+    r"(?<![a-z0-9])(?=[a-z0-9]*[0-9])[a-z0-9]{3,}(?![a-z0-9])"
+)
 WORD = re.compile(r"[a-z]{3,}")
 
 LEET_DIGIT: dict[str, str] = {
@@ -125,10 +127,12 @@ class RuleValidationError(ValueError):
 
 
 def _strip_format_controls(text: str) -> tuple[str, int]:
+    if text.isprintable():
+        return text, 0
     kept: list[str] = []
     removed = 0
     for char in text:
-        if unicodedata.category(char) == "Cf":
+        if not char.isprintable() and unicodedata.category(char) == "Cf":
             removed += 1
         else:
             kept.append(char)
@@ -176,8 +180,6 @@ def _deleet(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         token = match.group(0)
         if token in PROTECTED_FORMATS:
-            return token
-        if not any(char.isdigit() for char in token):
             return token
         return "".join(LEET_DIGIT.get(char, char) for char in token)
 

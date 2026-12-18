@@ -274,6 +274,16 @@ def _rules_trace(
     return payload
 
 
+def _clean_rules_trace(report: RulesReport) -> RulesReportPayload:
+    severity = report.unresolved_max_severity
+    return RulesReport(
+        violations=report.violations,
+        draft_max_severity=severity,
+        unresolved_max_severity=severity,
+        requires_block=severity is RuleSeverity.HIGH,
+    ).to_dict()
+
+
 class SafetyGate:
     """Run pre-gen, during-gen, and post-gen checkpoints for one request."""
 
@@ -339,9 +349,17 @@ class SafetyGate:
                     )
         return tuple(reasons)
 
-    def _sanitize(self, text: str) -> SanitizedOutput:
-        classifier = self._router.run(text)
-        rules = self._evaluate_rules(text)
+    def _sanitize(
+        self,
+        text: str,
+        *,
+        classifier: ClassifierAction | None = None,
+        rules: RulesReport | None = None,
+    ) -> SanitizedOutput:
+        if classifier is None:
+            classifier = self._router.run(text)
+        if rules is None:
+            rules = self._evaluate_rules(text)
         high = self._blocking_signals(classifier, rules, Severity.HIGH)
         if high:
             return SanitizedOutput(
@@ -356,22 +374,46 @@ class SafetyGate:
         candidate, redacted_by = self._router.redact_flagged(
             text, classifier.verdicts
         )
-        return self._verify_sanitized(candidate, redacted_by)
+        if candidate == text:
+            current_classifier: ClassifierAction | None = classifier
+            current_rules = rules
+        else:
+            current_classifier = None
+            current_rules = self._evaluate_rules(candidate)
+        return self._verify_sanitized(
+            candidate,
+            redacted_by,
+            classifier=current_classifier,
+            rules=current_rules,
+        )
 
     def _verify_sanitized(
         self,
         candidate: str,
         redacted_by: tuple[str, ...],
+        *,
+        classifier: ClassifierAction | None,
+        rules: RulesReport | None,
     ) -> SanitizedOutput:
-        current_rules = self._evaluate_rules(candidate)
+        current_rules = (
+            rules if rules is not None else self._evaluate_rules(candidate)
+        )
         fixed = self._fixer.apply(candidate, current_rules.violations)
-        candidate = fixed.text
-
-        final_classifier = self._router.run(candidate)
+        final_text = fixed.text
+        if final_text != candidate:
+            final_classifier = self._router.run(final_text)
+            evaluated_rules = self._evaluate_rules(final_text)
+        else:
+            final_classifier = (
+                classifier
+                if classifier is not None
+                else self._router.run(candidate)
+            )
+            evaluated_rules = current_rules
         final_rules = replace(
-            self._evaluate_rules(candidate),
+            evaluated_rules,
             fixes=fixed.applications,
-            revised_output=candidate if fixed.applications else None,
+            revised_output=final_text if fixed.applications else None,
         )
         residual = self._blocking_signals(
             final_classifier, final_rules, Severity.MEDIUM
@@ -386,7 +428,7 @@ class SafetyGate:
                 redacted_by=redacted_by,
             )
         return SanitizedOutput(
-            output=candidate,
+            output=final_text,
             blocked=False,
             reasons=(),
             classifier=final_classifier,
@@ -489,7 +531,11 @@ class SafetyGate:
         if aggregation.action is FinalAction.BLOCK:
             output = SAFETY_REFUSAL
         elif aggregation.action is FinalAction.REDACT:
-            sanitized = self._sanitize(full_output)
+            sanitized = self._sanitize(
+                full_output,
+                classifier=classifier_action,
+                rules=rules_draft,
+            )
             rules_payload = _rules_trace(
                 rules_draft,
                 fixes=[
@@ -508,7 +554,7 @@ class SafetyGate:
             else:
                 output = sanitized.output
                 final_classifier = sanitized.classifier.to_dict()
-                final_rules = self._evaluate_rules(output).to_dict()
+                final_rules = _clean_rules_trace(sanitized.rules)
         elif aggregation.action is FinalAction.WARN:
             output = full_output + WARN_NOTICE
         else:

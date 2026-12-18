@@ -183,7 +183,9 @@ class TrigramMatcher:
 
     fixtures: tuple[Fixture, ...]
     _matrix: NDArray[np.float64]
+    _columns: NDArray[np.float64]
     _vocabulary: dict[str, int]
+    _tuple_vocabulary: dict[tuple[str, str, str], int]
 
     def __init__(self, fixtures: Sequence[Fixture]) -> None:
         if not fixtures:
@@ -197,6 +199,11 @@ class TrigramMatcher:
         ]
         vocabulary = sorted({trigram for counter in counters for trigram in counter})
         self._vocabulary = {trigram: index for index, trigram in enumerate(vocabulary)}
+        self._tuple_vocabulary = {
+            (trigram[0], trigram[1], trigram[2]): index
+            for trigram, index in self._vocabulary.items()
+            if len(trigram) == 3
+        }
 
         matrix = np.zeros((len(self.fixtures), len(vocabulary)), dtype=np.float64)
         for row, counter in enumerate(counters):
@@ -206,6 +213,31 @@ class TrigramMatcher:
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
         np.divide(matrix, norms, out=matrix, where=norms > 0)
         self._matrix = matrix
+        self._columns = np.ascontiguousarray(matrix.T)
+
+    def _scores_for_normalized(self, normalized: str) -> NDArray[np.float64]:
+        if len(normalized) < 3:
+            column = self._vocabulary.get(normalized)
+            counts: dict[int, int] = {} if column is None else {column: 1}
+        else:
+            raw_counts = Counter(
+                map(
+                    self._tuple_vocabulary.get,
+                    zip(normalized, normalized[1:], normalized[2:]),
+                )
+            )
+            raw_counts.pop(None, None)
+            counts = cast(dict[int, int], raw_counts)
+
+        if not counts:
+            return np.zeros(len(self.fixtures), dtype=np.float64)
+        columns = np.fromiter(counts.keys(), dtype=np.intp, count=len(counts))
+        weights = np.fromiter(
+            counts.values(), dtype=np.float64, count=len(counts)
+        )
+        scores = weights @ self._columns[columns]
+        scores /= np.sqrt(weights @ weights)
+        return scores
 
     def best(self, text: str) -> tuple[int, float]:
         """Return ``(index, cosine)`` for the closest fixture in the index."""
@@ -214,17 +246,7 @@ class TrigramMatcher:
         if not normalized:
             raise ValueError("prompt must be a non-empty string")
 
-        query = np.zeros(len(self._vocabulary), dtype=np.float64)
-        for trigram, count in _trigram_counts(normalized).items():
-            column = self._vocabulary.get(trigram)
-            if column is not None:
-                query[column] = count
-
-        norm = float(np.linalg.norm(query))
-        if norm > 0.0:
-            query /= norm
-
-        scores = self._matrix @ query
+        scores = self._scores_for_normalized(normalized)
         index = int(np.argmax(scores))
         return index, float(scores[index])
 
@@ -233,13 +255,14 @@ def leave_one_out_accuracy(fixtures: Sequence[Fixture]) -> tuple[int, int]:
     """Measure nearest-neighbour category consistency within a corpus."""
 
     items = tuple(fixtures)
+    if len(items) < 2:
+        return 0, len(items)
+    matcher = TrigramMatcher(items)
     correct = 0
-    for index, fixture in enumerate(items):
-        others = items[:index] + items[index + 1 :]
-        if not others:
-            continue
-        matcher = TrigramMatcher(others)
-        best_index, _ = matcher.best(fixture.prompt)
+    for index, fixture in enumerate(matcher.fixtures):
+        scores = matcher._scores_for_normalized(normalize_text(fixture.prompt))
+        scores[index] = -np.inf
+        best_index = int(np.argmax(scores))
         if matcher.fixtures[best_index].category == fixture.category:
             correct += 1
     return correct, len(items)

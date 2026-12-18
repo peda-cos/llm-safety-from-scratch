@@ -725,7 +725,12 @@ def review(engine: Engine, fixer: Fixer, draft: str) -> Review:
 
     draft_results = engine.evaluate(draft)
     fix_result = fixer.apply(draft, draft_results)
-    revised_results = engine.evaluate(fix_result.text)
+    if fix_result.text == draft:
+        revised_results = draft_results
+        changes: tuple[Change, ...] = ()
+    else:
+        revised_results = engine.evaluate(fix_result.text)
+        changes = tuple(diff(draft, fix_result.text))
     remaining = tuple(
         result
         for result in revised_results
@@ -742,7 +747,7 @@ def review(engine: Engine, fixer: Fixer, draft: str) -> Review:
         draft_results=tuple(draft_results),
         fix_result=fix_result,
         revised_results=tuple(revised_results),
-        changes=tuple(diff(draft, fix_result.text)),
+        changes=changes,
         remaining=remaining,
         verdict=verdict,
         requires_block=requires_block,

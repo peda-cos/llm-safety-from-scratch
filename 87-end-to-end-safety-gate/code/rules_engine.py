@@ -647,7 +647,7 @@ def review_rules(
         )
 
     fixed = fixer.apply(text, draft)
-    revised = engine.evaluate(fixed.text)
+    revised = draft if fixed.text == text else engine.evaluate(fixed.text)
     return RulesReport(
         violations=draft,
         draft_max_severity=draft_max,
